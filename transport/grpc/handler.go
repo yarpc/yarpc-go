@@ -124,6 +124,7 @@ func (h *handler) getBasicTransportRequest(ctx context.Context, streamMethod str
 	if err := transport.ValidateRequest(transportRequest); err != nil {
 		return nil, nil, err
 	}
+	// The tracer extracts the parent span from md, so do not modify it.
 	return transportRequest, md, nil
 }
 

@@ -22,11 +22,18 @@ package grpc
 
 import (
 	"context"
+	"io"
 	"net"
 	"testing"
+	"time"
 
+	"github.com/opentracing/opentracing-go/ext"
+	"github.com/opentracing/opentracing-go/mocktracer"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/yarpc"
+	"go.uber.org/yarpc/api/transport"
+	"go.uber.org/yarpc/encoding/raw"
 	"go.uber.org/yarpc/yarpcerrors"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -118,6 +125,95 @@ func TestInvalidStreamMultipleHeaders(t *testing.T) {
 	require.Contains(t, err.Error(), "code:invalid-argument")
 	require.Contains(t, err.Error(), "header has more than one value: rpc-caller:[caller1 caller2]")
 }
+
+func TestHandlerExtractsParentSpanFromMetadata(t *testing.T) {
+	tracer := mocktracer.New()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	tran := NewTransport(Tracer(tracer))
+
+	server := yarpc.NewDispatcher(yarpc.Config{
+		Name:     "server",
+		Inbounds: yarpc.Inbounds{tran.NewInbound(listener)},
+	})
+	server.Register(raw.Procedure("echo", func(_ context.Context, body []byte) ([]byte, error) {
+		return body, nil
+	}))
+	server.Register([]transport.Procedure{{
+		Name:        "stream",
+		HandlerSpec: transport.NewStreamHandlerSpec(nopStreamHandler{}),
+		Encoding:    raw.Encoding,
+	}})
+	require.NoError(t, server.Start())
+	defer server.Stop()
+
+	outbound := tran.NewSingleOutbound(listener.Addr().String())
+	client := yarpc.NewDispatcher(yarpc.Config{
+		Name:      "client",
+		Outbounds: yarpc.Outbounds{"server": {Unary: outbound, Stream: outbound}},
+	})
+	require.NoError(t, client.Start())
+	defer client.Stop()
+
+	tests := []struct {
+		name string
+		call func(context.Context) error
+	}{
+		{
+			name: "unary",
+			call: func(ctx context.Context) error {
+				_, err := raw.New(client.ClientConfig("server")).Call(ctx, "echo", []byte("hello"))
+				return err
+			},
+		},
+		{
+			name: "stream",
+			call: func(ctx context.Context) error {
+				stream, err := outbound.CallStream(ctx, &transport.StreamRequest{
+					Meta: &transport.RequestMeta{
+						Caller:    "client",
+						Service:   "server",
+						Procedure: "stream",
+						Encoding:  raw.Encoding,
+					},
+				})
+				if err != nil {
+					return err
+				}
+				if _, err = stream.ReceiveMessage(ctx); err != io.EOF {
+					return err
+				}
+				return nil
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tracer.Reset()
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			require.NoError(t, tt.call(ctx))
+
+			var clientSpan, serverSpan *mocktracer.MockSpan
+			for _, span := range tracer.FinishedSpans() {
+				switch span.Tag(string(ext.SpanKind)) {
+				case ext.SpanKindRPCClientEnum:
+					clientSpan = span
+				case ext.SpanKindRPCServerEnum:
+					serverSpan = span
+				}
+			}
+			require.NotNil(t, clientSpan, "client span")
+			require.NotNil(t, serverSpan, "server span")
+			assert.Equal(t, clientSpan.SpanContext.TraceID, serverSpan.SpanContext.TraceID)
+			assert.Equal(t, clientSpan.SpanContext.SpanID, serverSpan.ParentID)
+		})
+	}
+}
+
+type nopStreamHandler struct{}
+
+func (nopStreamHandler) HandleStream(*transport.ServerStream) error { return nil }
 
 func TestToGRPCError(t *testing.T) {
 	t.Run("nil", func(t *testing.T) {
