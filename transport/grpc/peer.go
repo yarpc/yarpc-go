@@ -22,6 +22,7 @@ package grpc
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 
 	"go.uber.org/yarpc/api/peer"
@@ -109,6 +110,7 @@ func (t *Transport) newPeer(address string, options *dialOptions) (*grpcPeer, er
 	p.pool = connpool.NewPool(p.ctx, p.livePoolCfg, dial, t.options.logger, p.HostPort(), connpool.NewReporter(t.metrics))
 	p.pool.LogPrefix = "grpc"
 	p.pool.OnConnAdded = p.monitorConnWrapper
+	p.pool.Ready = waitForConnReady
 
 	// All connections are created via the pool's AddConn -- no special primary
 	// connection. ScaleDownFloor is 1 when scaling is off and min capped by max
@@ -138,6 +140,32 @@ func (p *grpcPeer) pickConn() *connpool.Wrapper[*grpc.ClientConn] {
 // active streams, as selected by pickConn -- is over the scale-up threshold.
 func (p *grpcPeer) tryScaleUp(leastLoadedConn *connpool.Wrapper[*grpc.ClientConn]) {
 	p.pool.TryScaleUp(leastLoadedConn)
+}
+
+// waitForConnReady is the pool's Ready hook: it returns once cc is connected.
+// grpc.Dial does not wait for that, so without it a connection the scaler adds
+// would be in the pool, and picked by the next request, while it is still
+// connecting or after it has failed to connect. A connection that fails to
+// connect is given up on at once rather than left to grpc-go's own retries: the
+// pool dials again, after its backoff, instead of keeping a connection it
+// cannot use.
+func waitForConnReady(ctx context.Context, cc *grpc.ClientConn) error {
+	for {
+		state := cc.GetState()
+		switch state {
+		case connectivity.Ready:
+			return nil
+		case connectivity.TransientFailure:
+			return fmt.Errorf("grpc: connection to %s failed", cc.Target())
+		case connectivity.Shutdown:
+			return fmt.Errorf("grpc: connection to %s was closed", cc.Target())
+		case connectivity.Idle:
+			cc.Connect()
+		}
+		if !cc.WaitForStateChange(ctx, state) {
+			return fmt.Errorf("grpc: connection to %s was not ready: %w", cc.Target(), ctx.Err())
+		}
+	}
 }
 
 // monitorConnWrapper is the pool's OnConnAdded callback, which the pool runs in

@@ -105,6 +105,9 @@ type Metrics struct {
 	// scaleUpBlockedTotal counts scale-up attempts that were skipped because
 	// the pool was already at MaxConnections.
 	scaleUpBlockedTotal *metrics.Counter
+	// scaleUpBackoffsTotal counts the times a round of scale-up dials failed
+	// and the pool started or lengthened a backoff before dialing again.
+	scaleUpBackoffsTotal *metrics.Counter
 	// connectionsByInFlight holds, per band of connectionLoadBuckets, how many
 	// active connections currently carry that many in-flight requests. It is
 	// sampled by the scaling monitor. Index i is the band labelled
@@ -326,7 +329,7 @@ func newMetrics(p MetricsParams) *Metrics {
 }
 
 // metricsCount is how many handles registerMetrics registers.
-const metricsCount = 17
+const metricsCount = 18
 
 // registerMetrics registers the metric handles on p.Meter, calling warn for
 // each one that fails to register and leaving that handle nil.
@@ -447,6 +450,15 @@ func registerMetrics(p MetricsParams, warn func(msg string, err error)) *Metrics
 	})
 	if err != nil {
 		warn("failed to create scale up blocked counter", err)
+	}
+
+	m.scaleUpBackoffsTotal, err = p.Meter.Counter(metrics.Spec{
+		Name:      prefix + "_scale_up_backoffs_total",
+		Help:      "Total number of times a round of scale-up dials failed and the pool started or lengthened a backoff before dialing again, aggregated across all peers.",
+		ConstTags: tags,
+	})
+	if err != nil {
+		warn("failed to create scale up backoffs counter", err)
 	}
 
 	m.connectionsByInFlight, err = registerBandGauges(p.Meter, metrics.Spec{
@@ -579,6 +591,13 @@ func (m *Metrics) incScaleUpBlocked() {
 		return
 	}
 	m.scaleUpBlockedTotal.Inc()
+}
+
+func (m *Metrics) incScaleUpBackoff() {
+	if m == nil || m.scaleUpBackoffsTotal == nil {
+		return
+	}
+	m.scaleUpBackoffsTotal.Inc()
 }
 
 func (m *Metrics) addActiveStreams(delta int64) {
@@ -746,6 +765,15 @@ func (r *Reporter) IncScaleUpBlocked() {
 		return
 	}
 	r.shared.incScaleUpBlocked()
+}
+
+// IncScaleUpBackoff records that a round of scale-up dials failed and the pool
+// started or lengthened a backoff before dialing again.
+func (r *Reporter) IncScaleUpBackoff() {
+	if r == nil {
+		return
+	}
+	r.shared.incScaleUpBackoff()
 }
 
 // streamStarted records a stream starting on one of the pool's connections.

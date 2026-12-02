@@ -41,7 +41,10 @@ import (
 type Conn interface {
 	// Close closes the underlying connection. It is called exactly once, by
 	// a transport-supplied per-connection watcher, immediately before that
-	// watcher removes the wrapper owning this connection from the pool.
+	// watcher removes the wrapper owning this connection from the pool. The
+	// pool itself calls it, instead, for a connection it dialed but never
+	// published: one that failed to become ready, or that was dialed as the
+	// pool was shutting down.
 	Close() error
 }
 
