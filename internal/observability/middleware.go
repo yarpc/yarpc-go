@@ -155,6 +155,7 @@ type DirectionalLevelsConfig struct {
 // configuration.
 func NewMiddleware(cfg Config) *Middleware {
 	m := &Middleware{newGraph(cfg.Scope, cfg.Logger, cfg.ContextExtractor, cfg.MetricTagsBlocklist, cfg.DisabledMetrics)}
+	m.graph.edges.init(_defaultGraphSize)
 
 	// Apply the default levels
 	applyLogLevelsConfig(&m.graph.inboundLevels, &cfg.Levels.Default)
