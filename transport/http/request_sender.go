@@ -155,7 +155,7 @@ type h2PeerSender struct {
 
 func (s *h2PeerSender) Do(req *http.Request) (*http.Response, error) {
 	for attempt := 0; ; attempt++ {
-		connSender, err := s.peer.h2Sender()
+		connSender, err := s.peer.h2Sender(req.Context())
 		if err != nil {
 			switch {
 			case errors.Is(err, errH2TransportStopping):
