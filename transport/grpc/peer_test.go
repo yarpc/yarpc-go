@@ -202,8 +202,9 @@ const testConnPoolServiceName = "test-svc"
 // monitor unit tests, mirroring newPeer's wiring. Start(0, false) is used so
 // no connection is dialed and no scaling monitor runs automatically -- tests
 // add connections explicitly via p.pool.AddConn(), which dials through
-// dialTestClientConn (no real server required). meter may be nil to leave
-// metrics disabled.
+// dialTestClientConn (no real server required). Unlike newPeer it leaves the
+// pool's Ready hook unset, since those connections never become ready. meter
+// may be nil to leave metrics disabled.
 func peerForPool(t *testing.T, cfg connpool.Config, meter *metrics.Scope) *grpcPeer {
 	t.Helper()
 	return peerForPoolOnTransport(t, NewTransport(), cfg, meter)

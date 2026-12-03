@@ -61,6 +61,14 @@ type Config struct {
 	ScalingMonitorInterval time.Duration
 }
 
+const (
+	// defaultReadyTimeout bounds how long AddReadyConn waits for a new
+	// connection to become ready.
+	defaultReadyTimeout = 5 * time.Second
+	// maxParallelDials bounds how many connections one scale-up dials at once.
+	maxParallelDials = 8
+)
+
 // Pool manages a dynamically-scaled set of connections of type T for a
 // single logical peer. Membership is a lock-free copy-on-write slice
 // (readers take a single atomic pointer load; writers CAS in a new slice),
@@ -83,6 +91,17 @@ type Pool[T Conn] struct {
 	// Dial creates one new underlying connection. Called by AddConn, both
 	// for the initial fill (Start) and by the scaler when scaling up.
 	Dial func(ctx context.Context) (T, error)
+
+	// Ready, if set, waits until a connection that Dial has just returned is
+	// ready to carry requests, and returns an error if it cannot become so
+	// (for gRPC, the connection fails to connect). AddReadyConn, which the
+	// scaler uses for the connections it adds, publishes a connection only
+	// once Ready has returned nil, and closes it instead if Ready fails, so
+	// requests are not routed to a connection that is still connecting or
+	// never will be usable. ctx is cancelled when the pool stops and after
+	// defaultReadyTimeout. Leave it nil for connections that are usable as
+	// soon as Dial returns.
+	Ready func(ctx context.Context, conn T) error
 
 	// OnConnAdded, if set, is run in its own goroutine by AddConn immediately
 	// after a new connection has been published into the pool. AddConn has
@@ -120,17 +139,29 @@ type Pool[T Conn] struct {
 
 	metrics *Reporter
 
+	// readyTimeout is how long AddReadyConn waits for Ready.
+	readyTimeout time.Duration
+
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	connsPtr  atomic.Pointer[[]*Wrapper[T]]
-	connCount atomic.Int32
+	connsPtr atomic.Pointer[[]*Wrapper[T]]
 
 	// isScaling is a CAS-guarded single-flight flag: at most one scale-up
 	// goroutine runs at a time, and its being set also tells CleanupIdleConns
 	// to hold off closing idle connections that TryScaleUp might reactivate.
 	isScaling              int32
 	atMaxConnectionsLogged atomic.Bool
+
+	// scaleUpFailures counts the scale-up rounds in a row in which a dial
+	// failed, and retryAfterNano is the time (see backoffNow) before which
+	// TryScaleUp does not start another round because of them; 0 means no
+	// backoff. Both are written only by the holder of isScaling. See
+	// noteDialFailure.
+	scaleUpFailures atomic.Int32
+	retryAfterNano  atomic.Int64
+	// createdAt is when the pool was created: the zero of backoffNow.
+	createdAt time.Time
 
 	// monitorStarted ensures the scaling monitor is started at most once.
 	monitorStarted atomic.Bool
@@ -172,6 +203,9 @@ func NewPool[T Conn](parentCtx context.Context, config func() Config, dial func(
 		ctx:      ctx,
 		cancel:   cancel,
 		stoppedC: make(chan struct{}),
+
+		readyTimeout: defaultReadyTimeout,
+		createdAt:    time.Now(),
 	}
 	// Publish a nil slice so LoadConns never returns a non-nil-pointer/nil-
 	// slice mismatch before the first AddConn call.
@@ -239,9 +273,13 @@ func (p *Pool[T]) LoadConns() []*Wrapper[T] {
 	return *ptr
 }
 
+// connectionCount returns how many connections the pool holds, in any state.
+func (p *Pool[T]) connectionCount() int { return len(p.LoadConns()) }
+
 // AddConn dials a new connection to the pool's address using Dial, appends
 // it to the pool, and invokes OnConnAdded so the caller can start watching
-// it.
+// it. The connection is published as soon as Dial returns, whether or not it
+// is ready to carry requests yet; see AddReadyConn.
 func (p *Pool[T]) AddConn() (*Wrapper[T], error) {
 	conn, err := p.Dial(p.ctx)
 	if err != nil {
@@ -249,6 +287,40 @@ func (p *Pool[T]) AddConn() (*Wrapper[T], error) {
 		return nil, err
 	}
 	p.metrics.IncDial()
+	return p.publish(conn)
+}
+
+// AddReadyConn is AddConn for a connection that must be usable before
+// requests are routed to it: once Dial has returned it waits for Ready, and
+// only then publishes the connection. If Ready fails, or the pool stops
+// meanwhile, the connection is closed and never becomes visible to PickConn.
+// Without a Ready hook it is AddConn.
+//
+// It blocks for as long as Dial and Ready do, and is safe to call from
+// several goroutines at once.
+func (p *Pool[T]) AddReadyConn() (*Wrapper[T], error) {
+	conn, err := p.Dial(p.ctx)
+	if err != nil {
+		p.metrics.IncDialFailure()
+		return nil, err
+	}
+	if p.Ready != nil {
+		ctx, cancel := context.WithTimeout(p.ctx, p.readyTimeout)
+		err := p.Ready(ctx, conn)
+		cancel()
+		if err != nil {
+			_ = conn.Close()
+			p.metrics.IncDialFailure()
+			return nil, err
+		}
+	}
+	p.metrics.IncDial()
+	return p.publish(conn)
+}
+
+// publish wraps a dialed connection, appends it to the pool and starts its
+// watcher. It closes the connection instead if the pool is shutting down.
+func (p *Pool[T]) publish(conn T) (*Wrapper[T], error) {
 	w := newWrapper(p.ctx, conn)
 	w.metrics = p.metrics
 
@@ -274,7 +346,6 @@ func (p *Pool[T]) AddConn() (*Wrapper[T], error) {
 		copy(next, oldSlice)
 		next[len(oldSlice)] = w
 		if p.connsPtr.CompareAndSwap(old, &next) {
-			p.connCount.Store(int32(len(next)))
 			break
 		}
 	}
@@ -312,7 +383,6 @@ func (p *Pool[T]) Remove(w *Wrapper[T]) {
 		copy(next, oldSlice[:idx])
 		copy(next[idx:], oldSlice[idx+1:])
 		if p.connsPtr.CompareAndSwap(old, &next) {
-			p.connCount.Store(int32(len(next)))
 			return
 		}
 	}
