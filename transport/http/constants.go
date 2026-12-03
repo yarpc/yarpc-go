@@ -49,6 +49,13 @@ var (
 	// requests. http2.ClientConn has no blocking wait-for-state-change
 	// primitive (unlike grpc.ClientConn), so health is polled instead.
 	defaultH2ConnHealthPollInterval = 5 * time.Second
+	// defaultH2ProbeTimeout is how long a connection that a request has timed
+	// out on may take to answer a PING before it is closed, unless
+	// HTTP2ProbeTimeout says otherwise. See probeH2Conn.
+	defaultH2ProbeTimeout = 3 * time.Second
+	// defaultH2ProbeInterval is how long a connection is left alone after a
+	// probe, so one whose requests keep timing out is not flooded with PINGs.
+	defaultH2ProbeInterval = time.Second
 	// defaultH2PoolConfig is the connection pool every peer of an HTTP/2
 	// outbound starts from. The values match the gRPC transport's defaults
 	// so both transports scale connections the same way out of the box.

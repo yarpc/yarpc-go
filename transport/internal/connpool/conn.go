@@ -85,6 +85,7 @@ type Wrapper[T Conn] struct {
 	streamCount int32 // accessed atomically
 	state       int32 // accessed atomically; holds a State
 	notReady    int32 // accessed atomically; 1 once SetReady(false) was called
+	probing     int32 // accessed atomically; 1 from TryStartProbe until EndProbe
 
 	createdAt      time.Time
 	lastIdleAtNano int64 // atomic unix nanos; set when transitioning to StateIdle
@@ -147,6 +148,15 @@ func (w *Wrapper[T]) SetReady(ready bool) {
 		atomic.StoreInt32(&w.notReady, 1)
 	}
 }
+
+// TryStartProbe reports whether the caller may check the connection's health
+// now. If it may, nobody else may until the caller has called EndProbe. It lets
+// a transport run at most one probe at a time on a connection, whoever notices
+// a problem with it.
+func (w *Wrapper[T]) TryStartProbe() bool { return atomic.CompareAndSwapInt32(&w.probing, 0, 1) }
+
+// EndProbe allows the next probe of the connection to start.
+func (w *Wrapper[T]) EndProbe() { atomic.StoreInt32(&w.probing, 0) }
 
 // GetState returns the current lifecycle state.
 func (w *Wrapper[T]) GetState() State { return State(atomic.LoadInt32(&w.state)) }
