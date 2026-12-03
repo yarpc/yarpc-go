@@ -239,6 +239,7 @@ func peerForPoolOnTransport(t *testing.T, tr *Transport, cfg connpool.Config, me
 	// ever balanced by the goroutine OnConnAdded runs, so any test that calls
 	// p.pool.AddConn() needs this set or the pool can never finish tearing down.
 	p.pool.OnConnAdded = p.monitorConnWrapper
+	p.pool.ReadyNow = connIsReady
 	require.NoError(t, p.pool.Start(0, false))
 	t.Cleanup(func() {
 		p.cancel()

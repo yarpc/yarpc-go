@@ -111,6 +111,7 @@ func (t *Transport) newPeer(address string, options *dialOptions) (*grpcPeer, er
 	p.pool.LogPrefix = "grpc"
 	p.pool.OnConnAdded = p.monitorConnWrapper
 	p.pool.Ready = waitForConnReady
+	p.pool.ReadyNow = connIsReady
 
 	// All connections are created via the pool's AddConn -- no special primary
 	// connection. ScaleDownFloor is 1 when scaling is off and min capped by max
@@ -168,6 +169,12 @@ func waitForConnReady(ctx context.Context, cc *grpc.ClientConn) error {
 	}
 }
 
+// connIsReady is the pool's ReadyNow hook: whether cc can carry requests at
+// this moment, which for gRPC is whether it is connected.
+func connIsReady(cc *grpc.ClientConn) bool {
+	return cc.GetState() == connectivity.Ready
+}
+
 // monitorConnWrapper is the pool's OnConnAdded callback, which the pool runs in
 // its own goroutine. It runs the per-connection health loop: it watches gRPC
 // connectivity state changes, keeps the peer status up to date, and triggers
@@ -195,6 +202,12 @@ func (p *grpcPeer) monitorConnWrapper(w *connpool.Wrapper[*grpc.ClientConn]) {
 	var grpcStatus connectivity.State
 	for {
 		grpcStatus = w.Conn.GetState()
+
+		// Only a Ready connection can carry requests. Telling the pool lets it
+		// route requests to the connections that can, rather than to one that
+		// is reconnecting or has failed, which has no requests in flight and so
+		// looks the least loaded.
+		w.SetReady(grpcStatus == connectivity.Ready)
 
 		// When a connection falls back to IDLE, no automatic reconnection
 		// happens. There are two options:

@@ -256,21 +256,35 @@ func (p *Pool[T]) fillToMinConnections() {
 // MaybeScaleDown checks whether the pool can be reduced by one connection.
 // When scaling is on, a connection is marked draining only if the remaining
 // active connections can absorb current load without crossing the hysteresis
-// band, and never below ScaleDownFloor. When scaling is off, extras drain
-// toward 1 regardless of load; in-flight streams finish on the draining
-// connection, then the idle timeout closes it.
+// band, and never below ScaleDownFloor. Only connections that are ready count
+// toward that. When scaling is off, extras drain toward 1 regardless of load;
+// in-flight streams finish on the draining connection, then the idle timeout
+// closes it.
 // Lock-free read path: loads an immutable snapshot via atomic.Pointer.Load().
 // The state mutation uses TransitionState so that concurrent reactivation by
 // TryScaleUp is mutually exclusive with the draining transition.
 func (p *Pool[T]) MaybeScaleDown() {
 	cfg := p.Config()
 
+	// Connections that are not ready carry nothing, so they are neither
+	// capacity nor a connection to give up. If none is ready, which is what a
+	// pool sees while its destination is unreachable, all of them are
+	// considered.
 	conns := p.LoadConns()
 	active := make([]*Wrapper[T], 0, len(conns))
+	var ready []*Wrapper[T]
 	for _, c := range conns {
 		if c.IsActive() {
 			active = append(active, c)
+			if c.IsReady() {
+				ready = append(ready, c)
+			}
 		}
+	}
+	notReady := 0
+	if len(ready) > 0 {
+		notReady = len(active) - len(ready)
+		active = ready
 	}
 
 	floor := ScaleDownFloor(cfg)
@@ -330,6 +344,7 @@ func (p *Pool[T]) MaybeScaleDown() {
 		zap.String("peer", p.ID),
 		zap.Int("active_connections_before", len(active)),
 		zap.Int("active_connections_after", len(active)-1),
+		zap.Int("not_ready_connections", notReady),
 		zap.Int32("total_streams", totalStreams),
 		zap.Int32("drained_conn_stream_count", target.StreamCount()),
 		zap.Int32("scale_down_threshold", scaleDownThreshold))
@@ -540,8 +555,9 @@ func (p *Pool[T]) TryScaleUp(leastLoadedConn *Wrapper[T]) {
 // scale-up trigger would ramp too slowly for a load that is far over what the
 // pool can carry, and dialing is not free, so the count follows the load
 // rather than a fixed step, but it does not ask for more than that size.
-// A threshold under two streams per connection cannot be sized against, and
-// asks for one.
+// Requests waiting on a connection that is not ready count as load, but that
+// connection does not count as capacity until it is ready. A threshold under
+// two streams per connection cannot be sized against, and asks for one.
 func (p *Pool[T]) connsNeeded(cfg Config) int {
 	// A connection asks for another one once it holds the threshold's worth of
 	// streams (see TryScaleUp), so each is given one fewer.
@@ -549,15 +565,17 @@ func (p *Pool[T]) connsNeeded(cfg Config) int {
 	if perConn < 1 {
 		return 1
 	}
-	var active, inFlight int32
+	var ready, inFlight int32
 	for _, c := range p.LoadConns() {
 		if c.IsActive() {
-			active++
 			inFlight += c.StreamCount()
+			if c.IsReady() {
+				ready++
+			}
 		}
 	}
 	want := (inFlight + perConn - 1) / perConn
-	return max(int(want-active), 1)
+	return max(int(want-ready), 1)
 }
 
 // dialConns dials n connections at once, each published as soon as it is
