@@ -643,6 +643,11 @@ func (p *Pool[T]) dialConns(n int, leastLoadedConn *Wrapper[T], threshold int32)
 // CleanupIdleConns cannot cancel a connection that is being reactivated.
 // Only one ReactivateIdleConn call runs at a time (guarded by the isScaling
 // CAS in TryScaleUp).
+//
+// A connection that is not ready (see Wrapper.IsReady) is never reactivated:
+// it could not carry the requests the reactivation is for, and for a
+// transport that marks a connection it is retiring as not ready, bringing it
+// back would send requests to it again.
 // Returns true if a connection was reactivated.
 func (p *Pool[T]) ReactivateIdleConn() bool {
 	conns := p.LoadConns()
@@ -652,7 +657,7 @@ func (p *Pool[T]) ReactivateIdleConn() bool {
 	for _, c := range conns {
 		// Only reactivate if the connection context is still live; a cancelled
 		// context means CleanupIdleConns has already scheduled it for closure.
-		if c.GetState() == StateIdle && c.ctx.Err() == nil {
+		if c.GetState() == StateIdle && c.ctx.Err() == nil && c.IsReady() {
 			if c.TransitionState(StateIdle, StateActive) {
 				atomic.StoreInt64(&c.lastIdleAtNano, 0)
 				return true
@@ -665,7 +670,7 @@ func (p *Pool[T]) ReactivateIdleConn() bool {
 	// once reactivated, preventing accumulation of stuck draining connections
 	// under sustained load.
 	for _, c := range conns {
-		if c.GetState() == StateDraining && c.ctx != nil && c.ctx.Err() == nil {
+		if c.GetState() == StateDraining && c.ctx != nil && c.ctx.Err() == nil && c.IsReady() {
 			if c.TransitionState(StateDraining, StateActive) {
 				return true
 			}
@@ -689,10 +694,11 @@ func (p *Pool[T]) reactivateWhileBackingOff() {
 }
 
 // hasReactivatableConn reports whether ReactivateIdleConn has a connection to
-// bring back: an idle or draining one whose context is still live.
+// bring back: an idle or draining one that is ready and whose context is still
+// live.
 func (p *Pool[T]) hasReactivatableConn() bool {
 	for _, c := range p.LoadConns() {
-		if s := c.GetState(); (s == StateIdle || s == StateDraining) && c.ctx != nil && c.ctx.Err() == nil {
+		if s := c.GetState(); (s == StateIdle || s == StateDraining) && c.ctx != nil && c.ctx.Err() == nil && c.IsReady() {
 			return true
 		}
 	}

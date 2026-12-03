@@ -816,6 +816,63 @@ func TestTransportSpec(t *testing.T) {
 	}
 }
 
+// The HTTP/2 probe timeout is set by the HTTP2ProbeTimeout option or by the
+// transport's http2ProbeTimeout key; the key wins, zero turns the probe off, and
+// a key that is left out keeps the option, or else the default. It is read from
+// the transport the config builds: the wantClient checks of TestTransportSpec go
+// through a hook that nothing calls.
+func TestTransportSpecHTTP2ProbeTimeout(t *testing.T) {
+	type attrs map[string]interface{}
+	tests := []struct {
+		desc string
+		opts []Option
+		cfg  attrs
+		want time.Duration
+	}{
+		{desc: "default", want: defaultH2ProbeTimeout},
+		{desc: "option", opts: []Option{HTTP2ProbeTimeout(time.Second)}, want: time.Second},
+		{desc: "option that turns the probe off", opts: []Option{HTTP2ProbeTimeout(0)}, want: 0},
+		{desc: "config", cfg: attrs{"http2ProbeTimeout": "2s"}, want: 2 * time.Second},
+		{desc: "config that turns the probe off", cfg: attrs{"http2ProbeTimeout": "0s"}, want: 0},
+		{
+			desc: "config overrides the option",
+			opts: []Option{HTTP2ProbeTimeout(time.Second)},
+			cfg:  attrs{"http2ProbeTimeout": "2s"},
+			want: 2 * time.Second,
+		},
+		{
+			desc: "config turns off a probe the option set",
+			opts: []Option{HTTP2ProbeTimeout(time.Second)},
+			cfg:  attrs{"http2ProbeTimeout": "0s"},
+			want: 0,
+		},
+		{
+			desc: "a key left out keeps the option",
+			opts: []Option{HTTP2ProbeTimeout(time.Second)},
+			cfg:  attrs{"keepAlive": "5s"},
+			want: time.Second,
+		},
+		{desc: "a key left out keeps the default", cfg: attrs{"keepAlive": "5s"}, want: defaultH2ProbeTimeout},
+	}
+	for _, tt := range tests {
+		t.Run(tt.desc, func(t *testing.T) {
+			configurator := yarpcconfig.New()
+			require.NoError(t, configurator.RegisterTransport(TransportSpec(tt.opts...)))
+			cfgData := attrs{"outbounds": attrs{"myservice": attrs{"http": attrs{"url": "http://localhost:4040/yarpc"}}}}
+			if tt.cfg != nil {
+				cfgData["transports"] = attrs{"http": tt.cfg}
+			}
+
+			cfg, err := configurator.LoadConfig("foo", cfgData)
+
+			require.NoError(t, err)
+			ob, ok := cfg.Outbounds["myservice"].Unary.(*Outbound)
+			require.True(t, ok, "expected *Outbound, got %T", cfg.Outbounds["myservice"].Unary)
+			assert.Equal(t, tt.want, ob.transport.h2ProbeTimeout)
+		})
+	}
+}
+
 func mapResolver(m map[string]string) func(string) (string, bool) {
 	return func(k string) (v string, ok bool) {
 		if m != nil {

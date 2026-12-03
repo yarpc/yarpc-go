@@ -93,6 +93,7 @@ func (ts *transportSpec) Spec() yarpcconfig.TransportSpec {
 //	    disableCompression: false
 //	    responseHeaderTimeout: 0s
 //	    connTimeout: 500ms
+//	    http2ProbeTimeout: 3s
 //	    connBackoff:
 //	      exponential:
 //	        first: 10ms
@@ -121,6 +122,13 @@ type TransportConfig struct {
 	ResponseHeaderTimeout time.Duration       `config:"responseHeaderTimeout"`
 	ConnTimeout           time.Duration       `config:"connTimeout"`
 	ConnBackoff           yarpcconfig.Backoff `config:"connBackoff"`
+	// HTTP2ProbeTimeout is how long an HTTP/2 connection that a request has
+	// timed out on may take to answer a PING before it is closed (see the
+	// HTTP2ProbeTimeout option). Zero turns the probe off. This field is a
+	// pointer because a duration left out of YAML decodes as zero, which would
+	// turn the probe off for every service that omits the field. When omitted,
+	// the programmatic option is kept, or the default (3s).
+	HTTP2ProbeTimeout *time.Duration `config:"http2ProbeTimeout"`
 	// ClientConnectionPool configures the per-peer HTTP/2 connection pool
 	// of outbounds that use HTTP/2 (see UseHTTP2), which scales the number
 	// of connections to a peer with load instead of multiplexing every
@@ -161,6 +169,9 @@ func (ts *transportSpec) buildTransport(tc *TransportConfig, k *yarpcconfig.Kit)
 	}
 	if tc.ConnTimeout > 0 {
 		options.connTimeout = tc.ConnTimeout
+	}
+	if tc.HTTP2ProbeTimeout != nil {
+		options.h2ProbeTimeout = *tc.HTTP2ProbeTimeout
 	}
 
 	// Connection pool options: only set values are applied, so that

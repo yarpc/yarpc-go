@@ -400,6 +400,10 @@ func (p *Pool[T]) Remove(w *Wrapper[T]) {
 	}
 }
 
+// IncProbeClosed records that a connection of the pool was closed because it did
+// not answer a health probe in time (see Wrapper.TryStartProbe).
+func (p *Pool[T]) IncProbeClosed() { p.metrics.IncProbeClosed() }
+
 // ConnDone signals that a per-connection watcher goroutine spawned from
 // OnConnAdded has finished. Must be called exactly once per such goroutine.
 func (p *Pool[T]) ConnDone() { p.connWg.Done() }

@@ -400,6 +400,9 @@ func TestHasReactivatableConn(t *testing.T) {
 		{"an idle connection already cancelled", []*Wrapper[*fakeConn]{cancelled(makeWrapper(StateIdle, 0))}, false},
 		{"a draining connection already cancelled", []*Wrapper[*fakeConn]{cancelled(makeWrapper(StateDraining, 3))}, false},
 		{"a connection being closed", []*Wrapper[*fakeConn]{makeWrapper(StateClosing, 0)}, false},
+		{"an idle connection that is not ready", []*Wrapper[*fakeConn]{makeNotReady(StateIdle, 0)}, false},
+		{"a draining connection that is not ready", []*Wrapper[*fakeConn]{makeNotReady(StateDraining, 3)}, false},
+		{"one that is ready among those that are not", []*Wrapper[*fakeConn]{makeNotReady(StateIdle, 0), makeNotReady(StateDraining, 1), makeWrapper(StateDraining, 1)}, true},
 		{"one usable among unusable", []*Wrapper[*fakeConn]{makeWrapper(StateClosing, 0), cancelled(makeWrapper(StateIdle, 0)), makeWrapper(StateDraining, 1)}, true},
 	}
 	for _, tt := range tests {

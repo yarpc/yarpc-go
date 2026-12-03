@@ -163,7 +163,7 @@ func (p *httpPeer) h2Sender(ctx context.Context) (sender, error) {
 	}
 	for {
 		if w := pool.PickConn(); w != nil {
-			return &h2ConnSender{wrapper: w, pool: pool}, nil
+			return &h2ConnSender{wrapper: w, pool: pool, probeTimeout: p.transport.h2ProbeTimeout}, nil
 		}
 		dial := p.joinH2Dial(pool)
 		select {
@@ -304,6 +304,93 @@ func (p *httpPeer) uncountH2ActivePeer() {
 	}
 }
 
+// retireH2Conn takes w out of service once its connection can no longer carry
+// new requests, and does nothing while it can. Only a connection that is closed
+// or closing (a GOAWAY, shutdown, or its idle timeout) is retired.
+// CanTakeNewRequest is not used: it is also false for a healthy connection that
+// is merely at its stream limit, and tearing that down under load would abort
+// its in-flight requests and add a re-dial to an already busy server.
+//
+// A closed connection has nothing left to protect, so it is cancelled at once.
+// A closing one is still finishing the requests that were already on it, which
+// the server has said it will answer after a GOAWAY, and cancelling it would
+// abort them. So it is only taken out of rotation, and is cancelled once none
+// are left. It is marked not ready so that the pool does not bring it back to
+// reuse it. Callers run this again when that may have happened: the connection's
+// watcher on every health poll, and a request that fails on it.
+func retireH2Conn(pool *connpool.Pool[*http2.ClientConn], w *connpool.Wrapper[*http2.ClientConn]) {
+	st := w.Conn.State()
+	if !st.Closed && !st.Closing {
+		return
+	}
+	// Transition state first so a concurrent PickConn can't hand this
+	// connection to another request in the window before the pool's watcher
+	// goroutine observes Cancel and removes it.
+	retired := w.TransitionState(connpool.StateActive, connpool.StateDraining)
+	w.SetReady(false)
+	if st.Closed || (st.StreamsActive == 0 && w.StreamCount() == 0) {
+		w.Cancel()
+	}
+	if retired && pool != nil {
+		// Moving a connection to draining does not refresh the pool's
+		// connection-state gauges, and one that is still finishing requests
+		// can stay that way for a while.
+		pool.RefreshMetrics()
+	}
+}
+
+// probeH2Conn checks, in the background, that w's connection still answers,
+// after a request on it has run out of time. A request that times out says
+// nothing about the connection when the server is merely slow, but it is also
+// how a connection looks that has silently died, or that the server accepted
+// and never served, and requests sent on such a connection keep waiting for
+// their own deadlines until the transport's idle health check closes it, which
+// takes longer than this does. So the connection is sent a PING, which a server
+// answers whatever its handlers are doing, and is closed and removed if there
+// is no answer within timeout. That fails the requests on it at once, and the
+// next ones get a new connection. A timeout of zero or less turns the probe off.
+//
+// A server that is stalled altogether, so that it does not answer a PING for
+// that long, looks the same as a dead connection, and its connection is closed
+// too: the requests on it were not being answered anyway.
+//
+// At most one probe runs at a time on a connection, and it is not probed again
+// until defaultH2ProbeInterval after, so a connection whose requests keep timing
+// out is not flooded with PINGs. A connection that is already out of service is
+// not probed.
+func probeH2Conn(pool *connpool.Pool[*http2.ClientConn], w *connpool.Wrapper[*http2.ClientConn], timeout time.Duration) {
+	if timeout <= 0 || !w.IsActive() || !w.TryStartProbe() {
+		return
+	}
+	interval := defaultH2ProbeInterval
+	go func() {
+		ctx, cancel := context.WithTimeout(w.Context(), timeout)
+		err := w.Conn.Ping(ctx)
+		cancel()
+		// If the connection was removed meanwhile, that is why the PING failed.
+		if err != nil && w.Context().Err() == nil {
+			if pool != nil {
+				pool.IncProbeClosed()
+				if pool.Logger != nil {
+					pool.Logger.Warn(pool.LogPrefix+": closing connection that did not answer a PING after a request on it timed out",
+						zap.String("peer", pool.ID),
+						zap.Duration("timeout", timeout),
+						zap.Error(err))
+				}
+			}
+			_ = w.Conn.Close()
+			retireH2Conn(pool, w)
+		}
+		timer := time.NewTimer(interval)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-w.Context().Done():
+		}
+		w.EndProbe()
+	}()
+}
+
 // watchH2Conn is h2Pool's OnConnAdded callback. http2.ClientConn has no
 // blocking wait-for-state-change primitive (unlike grpc.ClientConn's
 // WaitForStateChange, see transport/grpc/peer.go), so health is polled
@@ -320,16 +407,7 @@ func (p *httpPeer) watchH2Conn(w *connpool.Wrapper[*http2.ClientConn]) {
 	for {
 		select {
 		case <-ticker.C:
-			// Evict only a connection that is closed or closing (a GOAWAY,
-			// shutdown, or its idle timeout). CanTakeNewRequest is not
-			// used: it is also false for a healthy connection that is
-			// merely at its stream limit, and tearing that down under load
-			// would abort its in-flight requests and add a re-dial to an
-			// already busy server.
-			if st := w.Conn.State(); st.Closed || st.Closing {
-				w.TransitionState(connpool.StateActive, connpool.StateDraining)
-				w.Cancel()
-			}
+			retireH2Conn(p.loadH2Pool(), w)
 		case <-w.Context().Done():
 			w.Conn.Close()
 			pool := p.loadH2Pool()

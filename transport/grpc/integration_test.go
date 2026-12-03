@@ -1757,8 +1757,11 @@ func TestConnectionPoolIdleReactivation(t *testing.T) {
 		defer onFinish(nil)
 		p := apiPeer.(*grpcPeer)
 
-		// Mark the initial connection as idle (live context, so reactivation is allowed).
+		// Mark the initial connection as idle (live context, so reactivation is
+		// allowed). Only a connection that is ready is brought back, so let it
+		// connect first.
 		idleConn := p.pool.LoadConns()[0]
+		require.Eventually(t, idleConn.IsReady, 5*time.Second, time.Millisecond, "the connection must connect")
 		require.True(t, idleConn.TransitionState(connpool.StateActive, connpool.StateIdle))
 
 		// tryScaleUp should reactivate the idle conn instead of dialling.
