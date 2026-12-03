@@ -857,7 +857,6 @@ func newBarePool(t *testing.T, cfg Config, reporter *Reporter, conns ...*Wrapper
 	t.Cleanup(p.Stop)
 	snap := append([]*Wrapper[*fakeConn](nil), conns...)
 	p.connsPtr.Store(&snap)
-	p.connCount.Store(int32(len(snap)))
 	return p
 }
 
@@ -1529,7 +1528,6 @@ func TestScaler_RefreshMetricsReportsStateCounts(t *testing.T) {
 		makeWrapper(StateClosing, 0), // closing is not counted in any gauge
 	}
 	p.connsPtr.Store(&conns)
-	p.connCount.Store(int32(len(conns)))
 	p.RefreshMetrics()
 
 	active, draining, idle = reportedGauges(shared)

@@ -58,6 +58,7 @@ type transportOptions struct {
 	connTimeout                time.Duration
 	connBackoffStrategy        backoffapi.Strategy
 	innocenceWindow            time.Duration
+	h2ProbeTimeout             time.Duration
 	dialContext                func(ctx context.Context, network, addr string) (net.Conn, error)
 	jitter                     func(int64) int64
 	tracer                     opentracing.Tracer
@@ -94,6 +95,7 @@ var defaultTransportOptions = transportOptions{
 
 func newTransportOptions() transportOptions {
 	options := defaultTransportOptions
+	options.h2ProbeTimeout = defaultH2ProbeTimeout
 	options.tracer = opentracing.GlobalTracer()
 	return options
 }
@@ -215,6 +217,30 @@ func ConnBackoff(s backoffapi.Strategy) TransportOption {
 func InnocenceWindow(d time.Duration) TransportOption {
 	return func(options *transportOptions) {
 		options.innocenceWindow = d
+	}
+}
+
+// HTTP2ProbeTimeout sets how long a connection of an HTTP/2 outbound (see
+// UseHTTP2) may take to answer a PING, after a request on it has timed out,
+// before it is closed.
+//
+// A request that times out may have been sent on a connection that has silently
+// died. The transport's own health check closes such a connection only after
+// about 25 seconds, and until then every request sent on it fails by its own
+// deadline. So a connection a request has timed out on is sent a PING, which a
+// server answers whatever its handlers are doing. One that does not answer within
+// the timeout is closed, which fails the requests still on it at once and gives
+// the next request a new connection. A server that stalls for longer than the
+// timeout looks the same as a dead connection, and has its connections closed
+// too.
+//
+// A timeout of zero or less turns the probe off: connections are then left to
+// the transport's own health check.
+//
+// Defaults to 3 seconds.
+func HTTP2ProbeTimeout(d time.Duration) TransportOption {
+	return func(options *transportOptions) {
+		options.h2ProbeTimeout = d
 	}
 }
 
@@ -347,6 +373,7 @@ func (o *transportOptions) newTransport() *Transport {
 		connTimeout:                o.connTimeout,
 		connBackoffStrategy:        o.connBackoffStrategy,
 		innocenceWindow:            o.innocenceWindow,
+		h2ProbeTimeout:             o.h2ProbeTimeout,
 		jitter:                     o.jitter,
 		peers:                      make(map[peerKey]*httpPeer),
 		tracer:                     tracer,
@@ -499,6 +526,11 @@ type Transport struct {
 	connectorsGroup     sync.WaitGroup
 	innocenceWindow     time.Duration
 	jitter              func(int64) int64
+
+	// h2ProbeTimeout is how long a connection that a request has timed out on
+	// may take to answer a PING before it is closed; zero or less means it is
+	// not probed. See HTTP2ProbeTimeout.
+	h2ProbeTimeout time.Duration
 
 	tracer                    opentracing.Tracer
 	logger                    *zap.Logger
