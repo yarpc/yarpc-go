@@ -103,6 +103,13 @@ type Pool[T Conn] struct {
 	// soon as Dial returns.
 	Ready func(ctx context.Context, conn T) error
 
+	// ReadyNow, if set, reports whether a connection can carry requests at this
+	// moment. The pool asks it as a connection joins, so that the connection's
+	// readiness (see Wrapper.IsReady) is recorded from the start rather than
+	// assumed. After that the transport keeps it current with SetReady. Leave
+	// it nil for connections that can carry requests as soon as Dial returns.
+	ReadyNow func(conn T) bool
+
 	// OnConnAdded, if set, is run in its own goroutine by AddConn immediately
 	// after a new connection has been published into the pool. AddConn has
 	// already called connWg.Add(1) on this connection's behalf; OnConnAdded
@@ -335,6 +342,11 @@ func (p *Pool[T]) publish(conn T) (*Wrapper[T], error) {
 	p.connWg.Add(1)
 	p.addingCount.Add(-1)
 
+	// Record the connection's readiness before anyone can see it.
+	if p.ReadyNow != nil {
+		w.SetReady(p.ReadyNow(conn))
+	}
+
 	// CAS loop: copy the slice, append the new wrapper, publish atomically.
 	for {
 		old := p.connsPtr.Load()
@@ -393,17 +405,37 @@ func (p *Pool[T]) Remove(w *Wrapper[T]) {
 func (p *Pool[T]) ConnDone() { p.connWg.Done() }
 
 // PickConn returns the active connection with the fewest in-flight
-// streams/requests, or nil if the pool has no active connections.
+// streams/requests, or nil if the pool has no active connections. Connections
+// that are not ready are chosen only when no active connection is ready: a
+// connection that cannot carry requests has none in flight, so it would
+// otherwise look the least loaded and be picked over every connection that
+// can. Among equals the first in the pool wins.
 func (p *Pool[T]) PickConn() *Wrapper[T] {
 	conns := p.LoadConns()
-	var best *Wrapper[T]
+	// With one connection there is nothing to choose between, which is the
+	// common case.
+	if len(conns) == 1 {
+		if c := conns[0]; c.IsActive() {
+			return c
+		}
+		return nil
+	}
+	var best, bestReady *Wrapper[T]
+	var bestCount, bestReadyCount int32
 	for _, c := range conns {
 		if !c.IsActive() {
 			continue
 		}
-		if best == nil || c.StreamCount() < best.StreamCount() {
-			best = c
+		n := c.StreamCount()
+		if best == nil || n < bestCount {
+			best, bestCount = c, n
 		}
+		if (bestReady == nil || n < bestReadyCount) && c.IsReady() {
+			bestReady, bestReadyCount = c, n
+		}
+	}
+	if bestReady != nil {
+		return bestReady
 	}
 	return best
 }
