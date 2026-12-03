@@ -1715,6 +1715,10 @@ func TestConnectionPoolScaleDown(t *testing.T) {
 		require.NoError(t, err)
 		_, err = p.pool.AddConn()
 		require.NoError(t, err)
+		// Scale-down counts the connections that are ready, as the monitor
+		// finds them when it runs, so let the new ones connect first.
+		require.Eventually(t, func() bool { return poolConnsReady(p.pool) == 3 },
+			5*time.Second, time.Millisecond, "the new connections must connect")
 
 		// With 3 active connections, 0 total streams, and
 		// capacityAfterDrain = threshold*(3-1) = 80*2 = 160 > 0,
