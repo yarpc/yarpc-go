@@ -61,6 +61,9 @@ type Config struct {
 	ScalingMonitorInterval time.Duration
 }
 
+// maxParallelDials bounds how many connections one scale-up dials at once.
+const maxParallelDials = 8
+
 // Pool manages a dynamically-scaled set of connections of type T for a
 // single logical peer. Membership is a lock-free copy-on-write slice
 // (readers take a single atomic pointer load; writers CAS in a new slice),
@@ -83,6 +86,17 @@ type Pool[T Conn] struct {
 	// Dial creates one new underlying connection. Called by AddConn, both
 	// for the initial fill (Start) and by the scaler when scaling up.
 	Dial func(ctx context.Context) (T, error)
+
+	// ReadyNow, if set, reports whether a connection can carry requests at this
+	// moment. A connection joins the pool as soon as Dial returns, which for a
+	// transport that connects in the background is before it is connected, so
+	// the pool asks ReadyNow as the connection joins and records its readiness
+	// (see Wrapper.IsReady) from the start rather than assuming it. After that
+	// the transport keeps it current with SetReady. The pool counts a
+	// connection that is not ready as one it has, but routes requests to it only
+	// when no connection is ready. Leave ReadyNow nil for connections that can
+	// carry requests as soon as Dial returns.
+	ReadyNow func(conn T) bool
 
 	// OnConnAdded, if set, is run in its own goroutine by AddConn immediately
 	// after a new connection has been published into the pool. AddConn has
@@ -123,14 +137,23 @@ type Pool[T Conn] struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	connsPtr  atomic.Pointer[[]*Wrapper[T]]
-	connCount atomic.Int32
+	connsPtr atomic.Pointer[[]*Wrapper[T]]
 
 	// isScaling is a CAS-guarded single-flight flag: at most one scale-up
 	// goroutine runs at a time, and its being set also tells CleanupIdleConns
 	// to hold off closing idle connections that TryScaleUp might reactivate.
 	isScaling              int32
 	atMaxConnectionsLogged atomic.Bool
+
+	// scaleUpFailures counts the scale-up rounds in a row in which a dial
+	// failed, and retryAfterNano is the time (see backoffNow) before which
+	// TryScaleUp does not start another round because of them; 0 means no
+	// backoff. Both are written only by the holder of isScaling. See
+	// noteDialFailure.
+	scaleUpFailures atomic.Int32
+	retryAfterNano  atomic.Int64
+	// createdAt is when the pool was created: the zero of backoffNow.
+	createdAt time.Time
 
 	// monitorStarted ensures the scaling monitor is started at most once.
 	monitorStarted atomic.Bool
@@ -172,6 +195,8 @@ func NewPool[T Conn](parentCtx context.Context, config func() Config, dial func(
 		ctx:      ctx,
 		cancel:   cancel,
 		stoppedC: make(chan struct{}),
+
+		createdAt: time.Now(),
 	}
 	// Publish a nil slice so LoadConns never returns a non-nil-pointer/nil-
 	// slice mismatch before the first AddConn call.
@@ -239,9 +264,13 @@ func (p *Pool[T]) LoadConns() []*Wrapper[T] {
 	return *ptr
 }
 
+// connectionCount returns how many connections the pool holds, in any state.
+func (p *Pool[T]) connectionCount() int { return len(p.LoadConns()) }
+
 // AddConn dials a new connection to the pool's address using Dial, appends
 // it to the pool, and invokes OnConnAdded so the caller can start watching
-// it.
+// it. The connection is published as soon as Dial returns, whether or not it
+// is ready to carry requests yet; see ReadyNow.
 func (p *Pool[T]) AddConn() (*Wrapper[T], error) {
 	conn, err := p.Dial(p.ctx)
 	if err != nil {
@@ -263,6 +292,11 @@ func (p *Pool[T]) AddConn() (*Wrapper[T], error) {
 	p.connWg.Add(1)
 	p.addingCount.Add(-1)
 
+	// Record the connection's readiness before anyone can see it.
+	if p.ReadyNow != nil {
+		w.SetReady(p.ReadyNow(conn))
+	}
+
 	// CAS loop: copy the slice, append the new wrapper, publish atomically.
 	for {
 		old := p.connsPtr.Load()
@@ -274,7 +308,6 @@ func (p *Pool[T]) AddConn() (*Wrapper[T], error) {
 		copy(next, oldSlice)
 		next[len(oldSlice)] = w
 		if p.connsPtr.CompareAndSwap(old, &next) {
-			p.connCount.Store(int32(len(next)))
 			break
 		}
 	}
@@ -312,7 +345,6 @@ func (p *Pool[T]) Remove(w *Wrapper[T]) {
 		copy(next, oldSlice[:idx])
 		copy(next[idx:], oldSlice[idx+1:])
 		if p.connsPtr.CompareAndSwap(old, &next) {
-			p.connCount.Store(int32(len(next)))
 			return
 		}
 	}
@@ -323,17 +355,37 @@ func (p *Pool[T]) Remove(w *Wrapper[T]) {
 func (p *Pool[T]) ConnDone() { p.connWg.Done() }
 
 // PickConn returns the active connection with the fewest in-flight
-// streams/requests, or nil if the pool has no active connections.
+// streams/requests, or nil if the pool has no active connections. Connections
+// that are not ready are chosen only when no active connection is ready: a
+// connection that cannot carry requests has none in flight, so it would
+// otherwise look the least loaded and be picked over every connection that
+// can. Among equals the first in the pool wins.
 func (p *Pool[T]) PickConn() *Wrapper[T] {
 	conns := p.LoadConns()
-	var best *Wrapper[T]
+	// With one connection there is nothing to choose between, which is the
+	// common case.
+	if len(conns) == 1 {
+		if c := conns[0]; c.IsActive() {
+			return c
+		}
+		return nil
+	}
+	var best, bestReady *Wrapper[T]
+	var bestCount, bestReadyCount int32
 	for _, c := range conns {
 		if !c.IsActive() {
 			continue
 		}
-		if best == nil || c.StreamCount() < best.StreamCount() {
-			best = c
+		n := c.StreamCount()
+		if best == nil || n < bestCount {
+			best, bestCount = c, n
 		}
+		if (bestReady == nil || n < bestReadyCount) && c.IsReady() {
+			bestReady, bestReadyCount = c, n
+		}
+	}
+	if bestReady != nil {
+		return bestReady
 	}
 	return best
 }

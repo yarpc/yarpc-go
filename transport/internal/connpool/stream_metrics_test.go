@@ -228,6 +228,7 @@ func TestInFlightMetrics_NilSafe(t *testing.T) {
 	r.streamStarted()
 	r.streamFinished()
 	r.IncScaleUpBlocked()
+	r.IncScaleUpBackoff()
 	r.SetLoadBands([]int64{1}, []int64{1})
 
 	(&Metrics{}).addBands(nil, []int64{1})
@@ -238,6 +239,9 @@ func TestInFlightMetrics_NilSafe(t *testing.T) {
 	r.SetStreamBands([]int64{1})
 	r.SetStreams(1, 1)
 	(&Metrics{}).incScaleUpBlocked()
+	(&Metrics{}).incScaleUpBackoff()
+	var m *Metrics
+	m.incScaleUpBackoff()
 }
 
 func TestInFlightMetrics_ScaleUpBlockedAtMaxConnections(t *testing.T) {
@@ -270,6 +274,7 @@ func TestInFlightMetrics_RegisteredWithTags(t *testing.T) {
 	m.addPendingRequests(1)
 	m.addBands(m.connectionsByStreams, []int64{1})
 	m.incScaleUpBlocked()
+	m.incScaleUpBackoff()
 	m.addBands(m.connectionsByInFlight, []int64{1})
 
 	snap := root.Snapshot()
@@ -280,7 +285,7 @@ func TestInFlightMetrics_RegisteredWithTags(t *testing.T) {
 	for _, c := range snap.Counters {
 		names[c.Name] = c.Tags
 	}
-	for _, n := range []string{"p_in_flight_requests", "p_requests_total", "p_scale_up_blocked_total",
+	for _, n := range []string{"p_in_flight_requests", "p_requests_total", "p_scale_up_blocked_total", "p_scale_up_backoffs_total",
 		"p_active_streams", "p_pending_requests"} {
 		tags, ok := names[n]
 		require.True(t, ok, n)
