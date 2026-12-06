@@ -366,7 +366,7 @@ func TestPeersGetIndependentHTTP2Transports(t *testing.T) {
 	for _, p := range []*httpPeer{p1, p2} {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
 		require.NoError(t, err)
-		sender, err := p.h2Sender()
+		sender, err := p.h2Sender(context.Background())
 		require.NoError(t, err)
 		res, err := sender.Do(req)
 		require.NoError(t, err)
@@ -426,7 +426,7 @@ func TestH2PoolMetricsTrackDialAndTeardown(t *testing.T) {
 
 	assert.EqualValues(t, 0, activeConnGauge(), "no connection dialed yet")
 
-	sender, err := p.h2Sender()
+	sender, err := p.h2Sender(context.Background())
 	require.NoError(t, err)
 	req, err := http.NewRequest(http.MethodGet, server.URL, nil)
 	require.NoError(t, err)
@@ -461,7 +461,7 @@ func TestTransportStopStopsPeerH2Pools(t *testing.T) {
 
 	addr := strings.TrimPrefix(server.URL, "http://")
 	p := newPeer(addr, tr)
-	_, err := p.h2Sender()
+	_, err := p.h2Sender(context.Background())
 	require.NoError(t, err)
 
 	// Register the peer directly in the Transport's map, the way
@@ -523,8 +523,7 @@ func TestDialH2ConnNewClientConnFailure(t *testing.T) {
 
 // TestH2SenderReusesExistingConnection drives two requests through the same
 // peer and asserts a single dial: the second h2Sender call must return via
-// pool.PickConn's fast path (checked both before and after acquiring
-// h2DialMu) instead of dialing again.
+// pool.PickConn's fast path instead of dialing again.
 func TestH2SenderReusesExistingConnection(t *testing.T) {
 	var dials atomic.Int32
 	server := newH2TestServer(func(_ net.Conn, state http.ConnState) {
@@ -547,7 +546,7 @@ func TestH2SenderReusesExistingConnection(t *testing.T) {
 	})
 
 	for range 2 {
-		sender, err := p.h2Sender()
+		sender, err := p.h2Sender(context.Background())
 		require.NoError(t, err)
 		req, err := http.NewRequest(http.MethodGet, server.URL, nil)
 		require.NoError(t, err)
@@ -561,10 +560,9 @@ func TestH2SenderReusesExistingConnection(t *testing.T) {
 
 // TestH2SenderConcurrentFirstDial hammers a single cold peer's h2Sender
 // concurrently. Only one goroutine should win the race to create the pool
-// and dial the first connection; every other goroutine must take one of
-// h2Sender's two PickConn fast paths (the unlocked check before acquiring
-// h2DialMu, and the re-check immediately after acquiring it) rather than
-// attempting its own dial or pool creation.
+// and only one dial of the first connection should run; every other goroutine
+// must pick up the connection it makes rather than attempt its own dial or
+// pool creation.
 func TestH2SenderConcurrentFirstDial(t *testing.T) {
 	var dials atomic.Int32
 	server := newH2TestServer(func(_ net.Conn, state http.ConnState) {
@@ -593,7 +591,7 @@ func TestH2SenderConcurrentFirstDial(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, errs[i] = p.h2Sender()
+			_, errs[i] = p.h2Sender(context.Background())
 		}(i)
 	}
 	wg.Wait()
@@ -645,7 +643,7 @@ func TestWatchH2ConnEvictsUnhealthyConnection(t *testing.T) {
 		}
 	})
 
-	sender, err := p.h2Sender()
+	sender, err := p.h2Sender(context.Background())
 	require.NoError(t, err)
 	req, err := http.NewRequest(http.MethodGet, server.URL, nil)
 	require.NoError(t, err)
@@ -712,7 +710,7 @@ func TestWatchH2ConnKeepsSaturatedConnection(t *testing.T) {
 		}
 	})
 
-	sender, err := p.h2Sender()
+	sender, err := p.h2Sender(context.Background())
 	require.NoError(t, err)
 	inFlight := doAsync(t, sender, server.URL+"/slow")
 	<-slowStarted
@@ -763,11 +761,11 @@ func TestH2ActivePeersGauge(t *testing.T) {
 
 	assert.Zero(t, activePeersGauge(), "a bare httpPeer must not create an HTTP/2 pool")
 
-	_, err := p1.h2Sender()
+	_, err := p1.h2Sender(context.Background())
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, activePeersGauge(), "dialing a peer's first connection should count it as active")
 
-	_, err = p2.h2Sender()
+	_, err = p2.h2Sender(context.Background())
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, activePeersGauge(),
 		"a second, independent peer for the same address must add its own count, not error on re-registration")
@@ -801,7 +799,7 @@ func TestH2ActivePeersGaugeIgnoresFailedDial(t *testing.T) {
 	activePeersGauge := func() int64 { return scrapeGauge(t, root, "http2_peer_dedicated_transports") }
 
 	p := newPeer(addr, tr)
-	_, err = p.h2Sender()
+	_, err = p.h2Sender(context.Background())
 	require.Error(t, err, "dialing a closed port must fail")
 	require.NotNil(t, p.loadH2Pool(), "the pool exists even though it has no connection")
 	assert.Zero(t, activePeersGauge(), "a failed dial must not count the peer")
