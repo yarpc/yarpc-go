@@ -21,9 +21,8 @@
 package http
 
 // These tests cover how an inbound closes idle h2c connections by itself,
-// without Stop: x/net/http2 does once an HTTP/2 idle timeout passes. Where
-// that falls short of the two-phase graceful shutdown of RFC 9113 §6.8 today,
-// the assertions say so.
+// without Stop, once an HTTP/2 idle timeout passes: gracefully, with the two
+// GOAWAY frames of RFC 9113 §6.8.
 
 import (
 	"bufio"
@@ -50,8 +49,7 @@ import (
 )
 
 // h2cIdleTimeout is the HTTP/2 idle timeout of the inbounds below. Not
-// dilated into test time: x/net/http2 starts it as soon as it serves the
-// connection.
+// dilated into test time: it starts as soon as the connection is served.
 const h2cIdleTimeout = 500 * time.Millisecond
 
 // h2cIdleTimeouts are the inbound options that give HTTP/2 connections an
@@ -87,10 +85,9 @@ func TestInboundH2CIdleClose(t *testing.T) {
 }
 
 // TestInboundH2CIdleCloseWithPingAckHeldBack lets an h2c connection go idle,
-// with a client that never acknowledges the PING sent with the first GOAWAY.
-// Today the second GOAWAY does not wait for the PING ACK: x/net/http2 closes
-// idle connections with a GOAWAY of its own, which the first GOAWAY only
-// precedes.
+// with a client that never acknowledges the PING sent with the first GOAWAY:
+// the second GOAWAY must still arrive, but only once the PING ACK timeout has
+// passed, and the inbound must then close the connection.
 func TestInboundH2CIdleCloseWithPingAckHeldBack(t *testing.T) {
 	t.Parallel()
 	// How long the HTTP/2 shutdown helper waits for the PING ACK.
@@ -103,14 +100,16 @@ func TestInboundH2CIdleCloseWithPingAckHeldBack(t *testing.T) {
 	start := time.Now()
 
 	assert.Equal(t, uint32(1), c.nextGoAway(t), "second GOAWAY must carry the last processed stream")
-	assert.Less(t, time.Since(start), pingAckTimeout, "today the second GOAWAY does not wait for the PING ACK")
+	// The PING ACK timeout starts as the server writes the PING, a bit before.
+	assert.GreaterOrEqual(t, time.Since(start), pingAckTimeout*9/10,
+		"second GOAWAY must wait for the PING ACK until it times out")
 	c.readUntilClosed(t)
 }
 
 // TestInboundH2CIdleCloseRequestBeforeGoAways lets an h2c connection go idle,
 // with a client that opens a stream once the first GOAWAY arrived, but before
 // it read it: its request crossed the GOAWAY on the wire. The second GOAWAY
-// exists to cover such streams. Today it does not, and the stream is dropped.
+// exists to cover such streams: the stream must be served.
 func TestInboundH2CIdleCloseRequestBeforeGoAways(t *testing.T) {
 	t.Parallel()
 	for _, tt := range h2cIdleTimeouts {
@@ -122,10 +121,13 @@ func TestInboundH2CIdleCloseRequestBeforeGoAways(t *testing.T) {
 			assert.Equal(t, uint32(math.MaxInt32), c.nextGoAway(t),
 				"first GOAWAY must reserve the whole stream ID space")
 			c.ackPing(t, c.nextPing(t))
-			assert.Equal(t, uint32(1), c.nextGoAway(t),
-				"today the second GOAWAY leaves out the stream sent before the client read the first")
-			c.readUntilClosed(t, 3)
-			h.assertNotCalled(t, "today the stream sent before the client read the first GOAWAY is dropped")
+			last, bodies := c.nextGoAwayWithResponses(t, 3)
+			assert.Equal(t, uint32(3), last,
+				"second GOAWAY must carry the stream sent before the client read the first")
+			assert.Equal(t, map[uint32]string{3: "payload-3"}, bodies,
+				"the stream sent before the client read the first GOAWAY must be served")
+			h.awaitEntered(t)
+			c.readUntilClosed(t)
 		})
 	}
 }
@@ -133,9 +135,9 @@ func TestInboundH2CIdleCloseRequestBeforeGoAways(t *testing.T) {
 // TestInboundH2CIdleCloseRequestBetweenGoAways lets an h2c connection go idle,
 // with a client that opens a stream after it read the first GOAWAY, but before
 // it acknowledges the PING sent with it: the client may have sent the stream
-// before it read the GOAWAY, so the second GOAWAY must cover it. Today the
-// second GOAWAY is already on its way by then, and the stream is dropped.
-// The same goes for an inbound with a ConnState hook of its own.
+// before it read the GOAWAY, so the stream must be served, and the second
+// GOAWAY must cover it. The same goes for an inbound with a ConnState hook of
+// its own.
 func TestInboundH2CIdleCloseRequestBetweenGoAways(t *testing.T) {
 	t.Parallel()
 	for _, withHook := range []bool{false, true} {
@@ -152,10 +154,12 @@ func TestInboundH2CIdleCloseRequestBetweenGoAways(t *testing.T) {
 
 			c.openStream(t, 3, h2cRequestHeaders("block"), []byte("payload-3"))
 			c.ackPing(t, ping)
-			assert.Equal(t, uint32(1), c.nextGoAway(t),
-				"today the second GOAWAY leaves out the stream opened before the PING ACK")
-			c.readUntilClosed(t, 3)
-			h.assertNotCalled(t, "today the stream opened before the PING ACK is dropped")
+			last, bodies := c.nextGoAwayWithResponses(t, 3)
+			assert.Equal(t, uint32(3), last, "second GOAWAY must carry the stream opened before the PING ACK")
+			assert.Equal(t, map[uint32]string{3: "payload-3"}, bodies,
+				"the stream opened before the PING ACK must be served")
+			h.awaitEntered(t)
+			c.readUntilClosed(t)
 
 			if withHook {
 				conns.mu.Lock()
@@ -216,18 +220,16 @@ func TestInboundH2CNoIdleCloseByDefault(t *testing.T) {
 
 // TestInboundH2CIdleCloseGoClient lets the connection of Go's HTTP/2 client,
 // as proxies use it, to an inbound with an HTTP/2 idle timeout go idle; the
-// client then sends a request before it reads the first GOAWAY. Today the
-// request is dropped: Go's client retries it on a new connection if it has no
-// body, but fails it if it cannot replay its body.
+// client then sends a request before it reads the first GOAWAY. The request
+// must be served on that connection, whether Go's client could replay it on
+// a new one or not.
 func TestInboundH2CIdleCloseGoClient(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name string
 		// body returns the request body, and a channel closed once the
 		// client read it in full, if it has one.
-		body      func() (io.Reader, <-chan struct{})
-		wantErr   string
-		wantDials int32
+		body func() (io.Reader, <-chan struct{})
 	}{
 		{
 			name: "body",
@@ -235,14 +237,10 @@ func TestInboundH2CIdleCloseGoClient(t *testing.T) {
 				b := &onceReadBody{r: strings.NewReader("payload-2"), read: make(chan struct{})}
 				return b, b.read
 			},
-			wantErr: "http2: Transport: cannot retry err [http2: Transport received Server's graceful shutdown GOAWAY] " +
-				"after Request.Body was written",
-			wantDials: 1,
 		},
 		{
-			name:      "no body",
-			body:      func() (io.Reader, <-chan struct{}) { return http.NoBody, nil },
-			wantDials: 2,
+			name: "no body",
+			body: func() (io.Reader, <-chan struct{}) { return http.NoBody, nil },
 		},
 	}
 	for _, tt := range tests {
@@ -305,15 +303,8 @@ func TestInboundH2CIdleCloseGoClient(t *testing.T) {
 			}
 			conn.release()
 
-			err := <-callErr
-			assert.Equal(t, tt.wantDials, dials.Load(), "unexpected number of connections")
-			if tt.wantErr != "" {
-				require.Error(t, err, "today a request that cannot be replayed fails")
-				assert.Contains(t, err.Error(), tt.wantErr)
-				h.assertNotCalled(t, "today the request sent before the client read the first GOAWAY is dropped")
-				return
-			}
-			require.NoError(t, err, "today a request without a body is retried on a new connection")
+			require.NoError(t, <-callErr, "the request sent before the client read the first GOAWAY must succeed")
+			assert.Equal(t, int32(1), dials.Load(), "the request must be served on the connection it was sent on")
 			h.awaitEntered(t)
 		})
 	}
@@ -625,8 +616,8 @@ func TestInboundH2CUpgradeIdleClose(t *testing.T) {
 // h2c connection, between both GOAWAY frames, possibly with a stream the
 // client opens after it read the first, but before it acknowledges the PING
 // sent with it. Stop must not start over the graceful shutdown of the
-// connection, the second GOAWAY must cover such a stream, and Stop must
-// succeed once the connection closed. Today the stream is dropped.
+// connection, the stream must be served and covered by the second GOAWAY,
+// and Stop must succeed once the connection closed.
 func TestInboundH2CStopDuringIdleClose(t *testing.T) {
 	t.Parallel()
 	for _, withStream := range []bool{false, true} {
@@ -644,10 +635,16 @@ func TestInboundH2CStopDuringIdleClose(t *testing.T) {
 			}
 			c.ackPing(t, ping)
 
-			assert.Equal(t, uint32(1), c.nextGoAway(t),
-				"today the second GOAWAY leaves out the stream opened before the PING ACK")
-			c.readUntilClosedWithoutRestart(t, 3)
-			h.assertNotCalled(t, "today the stream opened before the PING ACK is dropped")
+			if withStream {
+				last, bodies := c.nextGoAwayWithResponses(t, 3)
+				assert.Equal(t, uint32(3), last, "second GOAWAY must carry the stream opened before the PING ACK")
+				assert.Equal(t, map[uint32]string{3: "payload-3"}, bodies,
+					"the stream opened before the PING ACK must be served")
+				h.awaitEntered(t)
+			} else {
+				assert.Equal(t, uint32(1), c.nextGoAway(t), "second GOAWAY must carry the last processed stream")
+			}
+			c.readUntilClosedWithoutRestart(t)
 			awaitStopped(t, stopErr)
 		})
 	}
@@ -656,8 +653,7 @@ func TestInboundH2CStopDuringIdleClose(t *testing.T) {
 // TestInboundH2CIdleTimeoutDuringStop stops an inbound with an idle h2c
 // connection, whose client holds back the PING ACK while the idle timeout
 // passes: the second GOAWAY must still wait for the PING ACK until it times
-// out, and Stop must succeed once the connection closed. Today the idle
-// timeout ends the first phase of the graceful shutdown early.
+// out, and Stop must succeed once the connection closed.
 func TestInboundH2CIdleTimeoutDuringStop(t *testing.T) {
 	t.Parallel()
 	// How long the HTTP/2 shutdown helper waits for the PING ACK.
@@ -673,8 +669,9 @@ func TestInboundH2CIdleTimeoutDuringStop(t *testing.T) {
 	start := time.Now()
 
 	assert.Equal(t, uint32(1), c.nextGoAway(t), "second GOAWAY must carry the last processed stream")
-	assert.Less(t, time.Since(start), pingAckTimeout,
-		"today the idle timeout ends the first phase of the graceful shutdown early")
+	// The PING ACK timeout starts as the server writes the PING, a bit before.
+	assert.GreaterOrEqual(t, time.Since(start), pingAckTimeout*9/10,
+		"second GOAWAY must wait for the PING ACK until it times out, idle or not")
 	c.readUntilClosedWithoutRestart(t)
 	awaitStopped(t, stopErr)
 }
@@ -748,6 +745,52 @@ func (c *manualPingH2CConn) readUntilClosed(t *testing.T, streamIDs ...uint32) {
 			assert.NotEqual(t, id, f.Header().StreamID, "unexpected frame %v", f)
 		}
 	}
+}
+
+// nextGoAwayWithResponses reads the next GOAWAY, and the responses on
+// streamIDs until each ends, which may come before or after it, and returns
+// the last stream ID of the GOAWAY, and the bodies of the responses. Each
+// must have status 200. The GOAWAY may be repeated, but not changed.
+func (c *manualPingH2CConn) nextGoAwayWithResponses(t *testing.T, streamIDs ...uint32) (uint32, map[uint32]string) {
+	open := make(map[uint32]bool, len(streamIDs))
+	for _, id := range streamIDs {
+		open[id] = true
+	}
+	bodies := make(map[uint32]string, len(streamIDs))
+	var (
+		goAway       bool
+		lastStreamID uint32
+	)
+	for !goAway || len(open) > 0 {
+		f := c.next(t)
+		if g, ok := f.(*http2.GoAwayFrame); ok {
+			assert.Equal(t, http2.ErrCodeNo, g.ErrCode, "graceful shutdown must use NO_ERROR")
+			if goAway {
+				assert.Equal(t, lastStreamID, g.LastStreamID, "a repeated GOAWAY must not change the last stream ID")
+			}
+			goAway, lastStreamID = true, g.LastStreamID
+			continue
+		}
+		id := f.Header().StreamID
+		require.True(t, open[id], "unexpected frame %v", f)
+		switch f := f.(type) {
+		case *http2.MetaHeadersFrame:
+			if status := f.PseudoValue("status"); status != "" {
+				assert.Equal(t, "200", status, "unexpected status for stream %d", id)
+			}
+			if f.StreamEnded() {
+				delete(open, id)
+			}
+		case *http2.DataFrame:
+			bodies[id] += string(f.Data())
+			if f.StreamEnded() {
+				delete(open, id)
+			}
+		case *http2.RSTStreamFrame:
+			require.FailNow(t, "stream reset", "stream %d was reset with %v", id, f.ErrCode)
+		}
+	}
+	return lastStreamID, bodies
 }
 
 // readUntilClosedWithoutRestart reads frames like readUntilClosed, and fails

@@ -67,7 +67,7 @@ func benchmarkH2CConnectionReads(b *testing.B, size int, parallel, buffered bool
 	})
 	var serverHandler http.Handler = h2c.NewHandler(handler, &http2.Server{})
 	if buffered {
-		serverHandler = newBufferedH2CHandler(handler, &http2.Server{})
+		serverHandler = newBufferedH2CHandler(handler, &http2.Server{}, nil)
 	}
 	server := httptest.NewUnstartedServer(serverHandler)
 	listener := &h2cCountingListener{Listener: server.Listener}

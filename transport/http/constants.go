@@ -21,10 +21,21 @@
 package http
 
 import (
+	"math"
 	"time"
 
 	"go.uber.org/yarpc/transport/internal/connpool"
 )
+
+// xNetTimeoutValue is the idle timeout that x/net/http2 gives h2c connections
+// when the HTTP/2 shutdown helper closes them once idle instead: long enough
+// to never pass. x/net/http2 closes an idle connection with a single GOAWAY,
+// which drops a request crossing it on the wire, while the helper closes it
+// with two, as RFC 9113 §6.8 describes. The helper reads IdleTimeout, or else
+// ReadTimeout, as x/net/http2 would: left at 0, the idle timeout of
+// x/net/http2 would fall back to them, so it is set to this instead.
+// ReadTimeout still bounds how long reading each request takes.
+const xNetTimeoutValue = time.Duration(math.MaxInt64)
 
 const (
 	// TransportName is the name of the transport.
