@@ -1715,6 +1715,10 @@ func TestConnectionPoolScaleDown(t *testing.T) {
 		require.NoError(t, err)
 		_, err = p.pool.AddConn()
 		require.NoError(t, err)
+		// A connection that is not ready is given up before a ready one, as the
+		// monitor finds them when it runs, so let the new ones connect first.
+		require.Eventually(t, func() bool { return poolConnsReady(p.pool) == 3 },
+			5*time.Second, time.Millisecond, "the new connections must connect")
 
 		// With 3 active connections, 0 total streams, and
 		// capacityAfterDrain = threshold*(3-1) = 80*2 = 160 > 0,
@@ -1752,6 +1756,11 @@ func TestConnectionPoolIdleReactivation(t *testing.T) {
 		require.NoError(t, err)
 		defer onFinish(nil)
 		p := apiPeer.(*grpcPeer)
+
+		// A connection that is not ready is never reactivated, so the one marked
+		// idle below must have connected first.
+		require.Eventually(t, func() bool { return poolConnsReady(p.pool) == 1 },
+			5*time.Second, time.Millisecond, "the initial connection must connect")
 
 		// Mark the initial connection as idle (live context, so reactivation is allowed).
 		idleConn := p.pool.LoadConns()[0]

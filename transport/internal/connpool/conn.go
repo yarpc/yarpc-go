@@ -41,7 +41,9 @@ import (
 type Conn interface {
 	// Close closes the underlying connection. It is called exactly once, by
 	// a transport-supplied per-connection watcher, immediately before that
-	// watcher removes the wrapper owning this connection from the pool.
+	// watcher removes the wrapper owning this connection from the pool. The
+	// pool itself calls it, instead, for a connection it dialed but never
+	// published, because it was dialed as the pool was shutting down.
 	Close() error
 }
 
@@ -79,8 +81,9 @@ type Wrapper[T Conn] struct {
 	// decrements the shared gauge.
 	metrics *Reporter
 
-	streamCount int32 // accessed atomically
-	state       int32 // accessed atomically; holds a State
+	streamCount int32       // accessed atomically
+	state       int32       // accessed atomically; holds a State
+	notReady    atomic.Bool // true once SetReady(false) was called
 
 	createdAt      time.Time
 	lastIdleAtNano int64 // atomic unix nanos; set when transitioning to StateIdle
@@ -126,6 +129,17 @@ func (w *Wrapper[T]) DecStreamCount() {
 
 // StreamCount returns the current in-flight request/stream count.
 func (w *Wrapper[T]) StreamCount() int32 { return atomic.LoadInt32(&w.streamCount) }
+
+// IsReady reports whether the connection can carry requests at the moment. A
+// connection is ready when it joins the pool, and stays so until its transport
+// reports otherwise with SetReady, as gRPC does while a connection is
+// reconnecting or has failed. PickConn avoids connections that are not ready
+// when it has a ready one to choose. The scaler counts them as capacity that is
+// on its way, and gives them up first when it scales down.
+func (w *Wrapper[T]) IsReady() bool { return !w.notReady.Load() }
+
+// SetReady records whether the connection can carry requests at the moment.
+func (w *Wrapper[T]) SetReady(ready bool) { w.notReady.Store(!ready) }
 
 // GetState returns the current lifecycle state.
 func (w *Wrapper[T]) GetState() State { return State(atomic.LoadInt32(&w.state)) }
