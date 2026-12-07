@@ -86,19 +86,10 @@ func (s *h2ConnSender) Do(req *http.Request) (*http.Response, error) {
 		// stream reset -- without the connection being at fault. Tearing the
 		// connection down for that would abort every other request still in
 		// flight on it, and the replacement dial would add load to a server
-		// that may already be struggling. So only evict a connection that
-		// can no longer carry requests: closed, or closing because of a
-		// GOAWAY or shutdown. (Not CanTakeNewRequest, which is also false
-		// for a healthy connection that is merely at its stream limit.)
-		if st := s.wrapper.Conn.State(); st.Closed || st.Closing {
-			// Evict immediately rather than waiting for the next
-			// health-poll tick (see httpPeer.watchH2Conn). Transition state
-			// first so a concurrent PickConn can't hand this connection to
-			// another request in the window before the pool's watcher
-			// goroutine observes Cancel and removes it.
-			s.wrapper.TransitionState(connpool.StateActive, connpool.StateDraining)
-			s.wrapper.Cancel()
-		}
+		// that may already be struggling. So only retire a connection that
+		// can no longer carry requests, and do it now rather than at the
+		// next health-poll tick (see retireH2Conn).
+		retireH2Conn(s.pool, s.wrapper)
 		return resp, err
 	}
 
@@ -155,7 +146,7 @@ type h2PeerSender struct {
 
 func (s *h2PeerSender) Do(req *http.Request) (*http.Response, error) {
 	for attempt := 0; ; attempt++ {
-		connSender, err := s.peer.h2Sender()
+		connSender, err := s.peer.h2Sender(req.Context())
 		if err != nil {
 			switch {
 			case errors.Is(err, errH2TransportStopping):
@@ -166,7 +157,7 @@ func (s *h2PeerSender) Do(req *http.Request) (*http.Response, error) {
 					"HTTP/2 peer %q was released: %w", s.peer.addr, err)
 			default:
 				return nil, yarpcerrors.Newf(yarpcerrors.CodeUnavailable,
-					"no HTTP/2 connection available for peer %q: %v", s.peer.addr, err)
+					"no HTTP/2 connection available for peer %q: %w", s.peer.addr, err)
 			}
 		}
 

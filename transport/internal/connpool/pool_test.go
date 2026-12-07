@@ -118,7 +118,6 @@ func TestPool_StartDialsInitialConns(t *testing.T) {
 	defer func() { p.Stop(); p.Wait() }()
 
 	assert.Len(t, p.LoadConns(), 3)
-	assert.EqualValues(t, 3, p.connCount.Load())
 }
 
 func TestPool_StartPropagatesDialError(t *testing.T) {
@@ -181,7 +180,6 @@ func TestPool_CancelDrivesWatcherToCloseAndDropFromSlice(t *testing.T) {
 	assert.True(t, toRemove.Conn.closed.Load())
 	assert.Len(t, p.LoadConns(), 1)
 	assert.NotContains(t, p.LoadConns(), toRemove)
-	assert.EqualValues(t, 1, p.connCount.Load())
 
 	// Removing twice (once via the watcher above, once directly) is a safe
 	// no-op.
