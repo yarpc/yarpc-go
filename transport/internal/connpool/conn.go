@@ -81,9 +81,9 @@ type Wrapper[T Conn] struct {
 	// decrements the shared gauge.
 	metrics *Reporter
 
-	streamCount int32 // accessed atomically
-	state       int32 // accessed atomically; holds a State
-	notReady    int32 // accessed atomically; 1 once SetReady(false) was called
+	streamCount int32       // accessed atomically
+	state       int32       // accessed atomically; holds a State
+	notReady    atomic.Bool // true once SetReady(false) was called
 
 	createdAt      time.Time
 	lastIdleAtNano int64 // atomic unix nanos; set when transitioning to StateIdle
@@ -136,16 +136,10 @@ func (w *Wrapper[T]) StreamCount() int32 { return atomic.LoadInt32(&w.streamCoun
 // reconnecting or has failed. PickConn avoids connections that are not ready
 // when it has a ready one to choose. The scaler counts them as capacity that is
 // on its way, and gives them up first when it scales down.
-func (w *Wrapper[T]) IsReady() bool { return atomic.LoadInt32(&w.notReady) == 0 }
+func (w *Wrapper[T]) IsReady() bool { return !w.notReady.Load() }
 
 // SetReady records whether the connection can carry requests at the moment.
-func (w *Wrapper[T]) SetReady(ready bool) {
-	if ready {
-		atomic.StoreInt32(&w.notReady, 0)
-	} else {
-		atomic.StoreInt32(&w.notReady, 1)
-	}
-}
+func (w *Wrapper[T]) SetReady(ready bool) { w.notReady.Store(!ready) }
 
 // GetState returns the current lifecycle state.
 func (w *Wrapper[T]) GetState() State { return State(atomic.LoadInt32(&w.state)) }
