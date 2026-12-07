@@ -26,8 +26,10 @@ package http
 // the assertions say so.
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -40,7 +42,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
+	yarpctls "go.uber.org/yarpc/api/transport/tls"
 	"go.uber.org/yarpc/internal/testtime"
+	"go.uber.org/yarpc/transport/internal/tls/testscenario"
 	"golang.org/x/net/http2"
 )
 
@@ -66,7 +70,7 @@ func TestInboundH2CIdleClose(t *testing.T) {
 	t.Parallel()
 	for _, tt := range h2cIdleTimeouts {
 		t.Run(tt.name, func(t *testing.T) {
-			_, c := startIdleH2C(t, tt.opt)
+			_, _, c := startIdleH2C(t, tt.opt)
 			start := time.Now()
 
 			assert.Equal(t, uint32(math.MaxInt32), c.nextGoAway(t),
@@ -91,7 +95,7 @@ func TestInboundH2CIdleCloseWithPingAckHeldBack(t *testing.T) {
 	// How long the HTTP/2 shutdown helper waits for the PING ACK.
 	const pingAckTimeout = time.Second
 
-	_, c := startIdleH2C(t, IdleTimeout(h2cIdleTimeout))
+	_, _, c := startIdleH2C(t, IdleTimeout(h2cIdleTimeout))
 	assert.Equal(t, uint32(math.MaxInt32), c.nextGoAway(t),
 		"first GOAWAY must reserve the whole stream ID space")
 	c.nextPing(t) // held back: never acknowledged
@@ -110,7 +114,7 @@ func TestInboundH2CIdleCloseRequestBeforeGoAways(t *testing.T) {
 	t.Parallel()
 	for _, tt := range h2cIdleTimeouts {
 		t.Run(tt.name, func(t *testing.T) {
-			h, c := startIdleH2C(t, tt.opt)
+			_, h, c := startIdleH2C(t, tt.opt)
 			c.awaitGoAway(t)
 			c.openStream(t, 3, h2cRequestHeaders("block"), []byte("payload-3"))
 
@@ -130,19 +134,35 @@ func TestInboundH2CIdleCloseRequestBeforeGoAways(t *testing.T) {
 // it acknowledges the PING sent with it: the client may have sent the stream
 // before it read the GOAWAY, so the second GOAWAY must cover it. Today the
 // second GOAWAY is already on its way by then, and the stream is dropped.
+// The same goes for an inbound with a ConnState hook of its own.
 func TestInboundH2CIdleCloseRequestBetweenGoAways(t *testing.T) {
 	t.Parallel()
-	h, c := startIdleH2C(t, IdleTimeout(h2cIdleTimeout))
-	assert.Equal(t, uint32(math.MaxInt32), c.nextGoAway(t),
-		"first GOAWAY must reserve the whole stream ID space")
-	ping := c.nextPing(t)
+	for _, withHook := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ConnState hook=%v", withHook), func(t *testing.T) {
+			conns := &serverConns{}
+			opts := []InboundOption{IdleTimeout(h2cIdleTimeout)}
+			if withHook {
+				opts = append(opts, conns.record())
+			}
+			_, h, c := startIdleH2C(t, opts...)
+			assert.Equal(t, uint32(math.MaxInt32), c.nextGoAway(t),
+				"first GOAWAY must reserve the whole stream ID space")
+			ping := c.nextPing(t)
 
-	c.openStream(t, 3, h2cRequestHeaders("block"), []byte("payload-3"))
-	c.ackPing(t, ping)
-	assert.Equal(t, uint32(1), c.nextGoAway(t),
-		"today the second GOAWAY leaves out the stream opened before the PING ACK")
-	c.readUntilClosed(t, 3)
-	h.assertNotCalled(t, "today the stream opened before the PING ACK is dropped")
+			c.openStream(t, 3, h2cRequestHeaders("block"), []byte("payload-3"))
+			c.ackPing(t, ping)
+			assert.Equal(t, uint32(1), c.nextGoAway(t),
+				"today the second GOAWAY leaves out the stream opened before the PING ACK")
+			c.readUntilClosed(t, 3)
+			h.assertNotCalled(t, "today the stream opened before the PING ACK is dropped")
+
+			if withHook {
+				conns.mu.Lock()
+				defer conns.mu.Unlock()
+				assert.Len(t, conns.conns, 1, "the ConnState hook of the inbound must still be called")
+			}
+		})
+	}
 }
 
 // TestInboundH2CIdleCloseRequestAfterGoAways lets an h2c connection go idle,
@@ -150,7 +170,7 @@ func TestInboundH2CIdleCloseRequestBetweenGoAways(t *testing.T) {
 // must not: the stream must not be processed.
 func TestInboundH2CIdleCloseRequestAfterGoAways(t *testing.T) {
 	t.Parallel()
-	h, c := startIdleH2C(t, IdleTimeout(h2cIdleTimeout))
+	_, h, c := startIdleH2C(t, IdleTimeout(h2cIdleTimeout))
 	assert.Equal(t, uint32(math.MaxInt32), c.nextGoAway(t),
 		"first GOAWAY must reserve the whole stream ID space")
 	c.ackPing(t, c.nextPing(t))
@@ -189,7 +209,7 @@ func TestInboundH2CNoIdleCloseWithCallInFlight(t *testing.T) {
 // open.
 func TestInboundH2CNoIdleCloseByDefault(t *testing.T) {
 	t.Parallel()
-	_, c := startIdleH2C(t)
+	_, _, c := startIdleH2C(t)
 	c.assertSilent(t, 2*h2cIdleTimeout, "without an idle timeout, the inbound must not close an idle connection")
 }
 
@@ -298,9 +318,271 @@ func TestInboundH2CIdleCloseGoClient(t *testing.T) {
 	}
 }
 
+// TestInboundH2CIdleTimeoutOverReadTimeout lets an h2c connection to an
+// inbound with both IdleTimeout and a shorter ReadTimeout go idle: the
+// inbound must close it once IdleTimeout passes, not ReadTimeout.
+func TestInboundH2CIdleTimeoutOverReadTimeout(t *testing.T) {
+	t.Parallel()
+	_, _, c := startIdleH2C(t, ReadTimeout(h2cIdleTimeout/2), IdleTimeout(h2cIdleTimeout))
+	start := time.Now()
+
+	assert.Equal(t, uint32(math.MaxInt32), c.nextGoAway(t),
+		"first GOAWAY must reserve the whole stream ID space")
+	assert.GreaterOrEqual(t, time.Since(start), h2cIdleTimeout*9/10,
+		"first GOAWAY came before IdleTimeout: ReadTimeout must not apply")
+	c.ackPing(t, c.nextPing(t))
+	assert.Equal(t, uint32(1), c.nextGoAway(t), "second GOAWAY must carry the last processed stream")
+	c.readUntilClosed(t)
+}
+
+// TestInboundH2CIdleTimerRestartsWithCalls completes calls on an h2c
+// connection to an inbound with an HTTP/2 idle timeout, each within the
+// timeout of the previous one: the inbound must only close the connection
+// once idle for the timeout after the last one.
+func TestInboundH2CIdleTimerRestartsWithCalls(t *testing.T) {
+	t.Parallel()
+	for _, tt := range h2cIdleTimeouts {
+		t.Run(tt.name, func(t *testing.T) {
+			_, h, c := startIdleH2C(t, tt.opt)
+			for id := uint32(3); id <= 5; id += 2 {
+				time.Sleep(h2cIdleTimeout / 5)
+				payload := fmt.Sprintf("payload-%d", id)
+				c.openStream(t, id, h2cRequestHeaders("block"), []byte(payload))
+				h.awaitEntered(t)
+				require.Equal(t, map[uint32]string{id: payload}, c.responses(t, id),
+					"stream %d must complete: the connection was idle for less than the timeout", id)
+			}
+			start := time.Now()
+
+			assert.Equal(t, uint32(math.MaxInt32), c.nextGoAway(t),
+				"first GOAWAY must reserve the whole stream ID space")
+			assert.GreaterOrEqual(t, time.Since(start), h2cIdleTimeout*9/10,
+				"first GOAWAY came before the idle timeout restarted by the last call passed")
+			c.ackPing(t, c.nextPing(t))
+			assert.Equal(t, uint32(5), c.nextGoAway(t), "second GOAWAY must carry the last processed stream")
+			c.readUntilClosed(t)
+		})
+	}
+}
+
+// TestInboundH2CReadTimeoutBoundsRequestBody opens a stream on an h2c
+// connection to an inbound with ReadTimeout, but never sends its body: the
+// call must fail once ReadTimeout passes, with the connection still open, and
+// the inbound must then close the connection once idle for ReadTimeout.
+func TestInboundH2CReadTimeoutBoundsRequestBody(t *testing.T) {
+	t.Parallel()
+	_, _, c := startIdleH2C(t, ReadTimeout(h2cIdleTimeout))
+	start := time.Now()
+	c.writeHeaders(t, 3, h2cRequestHeaders("block")) // its body never comes
+
+	var (
+		status  string
+		failed  time.Duration // when stream 3 ended
+		goAway  *http2.GoAwayFrame
+		stream3 []http2.Frame
+	)
+	for goAway == nil {
+		switch f := c.next(t).(type) {
+		case *http2.GoAwayFrame:
+			goAway = f
+		case *http2.MetaHeadersFrame:
+			if s := f.PseudoValue("status"); s != "" {
+				status = s
+			}
+			stream3 = append(stream3, f)
+			if f.StreamEnded() && failed == 0 {
+				failed = time.Since(start)
+			}
+		case *http2.DataFrame:
+			stream3 = append(stream3, f)
+			if f.StreamEnded() && failed == 0 {
+				failed = time.Since(start)
+			}
+		case *http2.RSTStreamFrame:
+			stream3 = append(stream3, f)
+			if failed == 0 {
+				failed = time.Since(start)
+			}
+		default:
+			require.FailNow(t, "unexpected frame", "want stream 3 to end, then a GOAWAY, got %v", f)
+		}
+	}
+	for _, f := range stream3 {
+		assert.Equal(t, uint32(3), f.Header().StreamID, "unexpected frame %v", f)
+	}
+	require.NotZero(t, failed, "stream 3 must end before the connection is closed")
+	assert.GreaterOrEqual(t, failed, h2cIdleTimeout*9/10, "stream 3 failed before ReadTimeout")
+	assert.NotEqual(t, "200", status, "a call without its body must fail")
+
+	assert.Equal(t, http2.ErrCodeNo, goAway.ErrCode, "graceful shutdown must use NO_ERROR")
+	assert.Equal(t, uint32(math.MaxInt32), goAway.LastStreamID,
+		"first GOAWAY must reserve the whole stream ID space")
+	assert.GreaterOrEqual(t, time.Since(start), failed+h2cIdleTimeout*9/10,
+		"first GOAWAY came before the connection was idle for ReadTimeout")
+	c.ackPing(t, c.nextPing(t))
+	assert.Equal(t, uint32(3), c.nextGoAway(t), "second GOAWAY must carry the last processed stream")
+	c.readUntilClosed(t)
+}
+
+// TestInboundH2CIdleCloseWithoutShutdownHelper lets an h2c connection to an
+// inbound without the HTTP/2 shutdown helper go idle: x/net/http2 must still
+// close it, after its single GOAWAY.
+func TestInboundH2CIdleCloseWithoutShutdownHelper(t *testing.T) {
+	t.Parallel()
+	for _, tt := range h2cIdleTimeouts {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, c := startIdleH2C(t, DisableHTTP2ShutdownHelper(true), tt.opt)
+			start := time.Now()
+
+			assert.Equal(t, uint32(1), c.nextGoAway(t),
+				"without the helper, the only GOAWAY must carry the last processed stream")
+			assert.GreaterOrEqual(t, time.Since(start), h2cIdleTimeout*9/10, "GOAWAY came before the idle timeout")
+			c.readUntilClosed(t)
+		})
+	}
+}
+
+// TestInboundH2CIdleCloseWithTLSPermissive lets a cleartext h2c connection
+// to an inbound that also accepts TLS go idle: the inbound must close it
+// after both GOAWAY frames.
+func TestInboundH2CIdleCloseWithTLSPermissive(t *testing.T) {
+	t.Parallel()
+	scenario := testscenario.Create(t, time.Minute, time.Minute)
+	_, _, c := startIdleH2C(t,
+		InboundTLSConfiguration(scenario.ServerTLSConfig()),
+		InboundTLSMode(yarpctls.Permissive),
+		IdleTimeout(h2cIdleTimeout),
+	)
+	start := time.Now()
+
+	assert.Equal(t, uint32(math.MaxInt32), c.nextGoAway(t),
+		"first GOAWAY must reserve the whole stream ID space")
+	assert.GreaterOrEqual(t, time.Since(start), h2cIdleTimeout*9/10, "first GOAWAY came before the idle timeout")
+	c.ackPing(t, c.nextPing(t))
+	assert.Equal(t, uint32(1), c.nextGoAway(t), "second GOAWAY must carry the last processed stream")
+	c.readUntilClosed(t)
+}
+
+// TestInboundHTTP1IdleClose lets an HTTP/1.1 keep-alive connection to an
+// inbound go idle: the inbound must close it once idle for IdleTimeout, or
+// else ReadTimeout, and leave it open without either.
+func TestInboundHTTP1IdleClose(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		opts      []InboundOption
+		wantClose bool
+	}{
+		{name: "IdleTimeout", opts: []InboundOption{IdleTimeout(h2cIdleTimeout)}, wantClose: true},
+		{name: "ReadTimeout", opts: []InboundOption{ReadTimeout(h2cIdleTimeout)}, wantClose: true},
+		{name: "no timeout"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inbound, h := startBlockingInbound(t, tt.opts...)
+			h.releaseAll()
+			addr := inbound.Addr().String()
+			conn, err := net.Dial("tcp", addr)
+			require.NoError(t, err, "failed to dial %v", addr)
+			t.Cleanup(func() { _ = conn.Close() })
+			require.NoError(t, conn.SetDeadline(time.Now().Add(10*testtime.Second)))
+
+			var req strings.Builder
+			fmt.Fprintf(&req, "POST / HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n", addr, len("payload"))
+			for k, v := range h2cRequestHeaders("block") {
+				fmt.Fprintf(&req, "%s: %s\r\n", k, v)
+			}
+			req.WriteString("\r\npayload")
+			_, err = io.WriteString(conn, req.String())
+			require.NoError(t, err, "failed to write the request")
+			r := bufio.NewReader(conn)
+			res, err := http.ReadResponse(r, nil)
+			require.NoError(t, err, "failed to read the response")
+			body, err := io.ReadAll(res.Body)
+			require.NoError(t, err, "failed to read the response body")
+			require.Equal(t, http.StatusOK, res.StatusCode, "unexpected status")
+			require.Equal(t, "payload", string(body), "unexpected body")
+			h.awaitEntered(t)
+			start := time.Now()
+
+			if !tt.wantClose {
+				require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*h2cIdleTimeout)))
+				_, err = r.ReadByte()
+				var netErr net.Error
+				if assert.ErrorAs(t, err, &netErr, "without a timeout, the inbound must not close an idle connection") {
+					assert.True(t, netErr.Timeout(), "without a timeout, the inbound must not close an idle connection")
+				}
+				return
+			}
+			_, err = r.ReadByte()
+			assert.ErrorIs(t, err, io.EOF, "the inbound must close the idle connection")
+			assert.GreaterOrEqual(t, time.Since(start), h2cIdleTimeout*9/10,
+				"the inbound closed the connection before the idle timeout")
+		})
+	}
+}
+
+// TestInboundH2CStopDuringIdleClose stops an inbound while it closes an idle
+// h2c connection, between both GOAWAY frames, possibly with a stream the
+// client opens after it read the first, but before it acknowledges the PING
+// sent with it. Stop must not start over the graceful shutdown of the
+// connection, the second GOAWAY must cover such a stream, and Stop must
+// succeed once the connection closed. Today the stream is dropped.
+func TestInboundH2CStopDuringIdleClose(t *testing.T) {
+	t.Parallel()
+	for _, withStream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream between GOAWAYs=%v", withStream), func(t *testing.T) {
+			inbound, h, c := startIdleH2C(t, IdleTimeout(h2cIdleTimeout))
+			assert.Equal(t, uint32(math.MaxInt32), c.nextGoAway(t),
+				"first GOAWAY must reserve the whole stream ID space")
+			ping := c.nextPing(t)
+
+			stopErr := make(chan error, 1)
+			go func() { stopErr <- inbound.Stop() }()
+			awaitListenerClosed(t, c.addr)
+			if withStream {
+				c.openStream(t, 3, h2cRequestHeaders("block"), []byte("payload-3"))
+			}
+			c.ackPing(t, ping)
+
+			assert.Equal(t, uint32(1), c.nextGoAway(t),
+				"today the second GOAWAY leaves out the stream opened before the PING ACK")
+			c.readUntilClosedWithoutRestart(t, 3)
+			h.assertNotCalled(t, "today the stream opened before the PING ACK is dropped")
+			awaitStopped(t, stopErr)
+		})
+	}
+}
+
+// TestInboundH2CIdleTimeoutDuringStop stops an inbound with an idle h2c
+// connection, whose client holds back the PING ACK while the idle timeout
+// passes: the second GOAWAY must still wait for the PING ACK until it times
+// out, and Stop must succeed once the connection closed. Today the idle
+// timeout ends the first phase of the graceful shutdown early.
+func TestInboundH2CIdleTimeoutDuringStop(t *testing.T) {
+	t.Parallel()
+	// How long the HTTP/2 shutdown helper waits for the PING ACK.
+	const pingAckTimeout = time.Second
+
+	inbound, _, c := startIdleH2C(t, IdleTimeout(h2cIdleTimeout))
+	stopErr := make(chan error, 1)
+	go func() { stopErr <- inbound.Stop() }()
+
+	assert.Equal(t, uint32(math.MaxInt32), c.nextGoAway(t),
+		"first GOAWAY must reserve the whole stream ID space")
+	c.nextPing(t) // held back: never acknowledged
+	start := time.Now()
+
+	assert.Equal(t, uint32(1), c.nextGoAway(t), "second GOAWAY must carry the last processed stream")
+	assert.Less(t, time.Since(start), pingAckTimeout,
+		"today the idle timeout ends the first phase of the graceful shutdown early")
+	c.readUntilClosedWithoutRestart(t)
+	awaitStopped(t, stopErr)
+}
+
 // startIdleH2C starts an inbound with opts, and an h2c client that completes
 // a call on stream 1 to it: the connection is idle from then on.
-func startIdleH2C(t *testing.T, opts ...InboundOption) (*blockingHandler, *manualPingH2CConn) {
+func startIdleH2C(t *testing.T, opts ...InboundOption) (*Inbound, *blockingHandler, *manualPingH2CConn) {
 	inbound, h := startBlockingInbound(t, opts...)
 	h.releaseAll()
 	c := dialManualPingH2C(t, inbound.Addr().String())
@@ -308,7 +590,7 @@ func startIdleH2C(t *testing.T, opts ...InboundOption) (*blockingHandler, *manua
 	c.openStream(t, 1, h2cRequestHeaders("block"), []byte("payload-1"))
 	h.awaitEntered(t)
 	require.Equal(t, map[uint32]string{1: "payload-1"}, c.responses(t, 1), "stream 1 must complete")
-	return h, c
+	return inbound, h, c
 }
 
 // assertNotCalled asserts that no call reached h since the last awaitEntered.
@@ -366,6 +648,50 @@ func (c *manualPingH2CConn) readUntilClosed(t *testing.T, streamIDs ...uint32) {
 		for _, id := range streamIDs {
 			assert.NotEqual(t, id, f.Header().StreamID, "unexpected frame %v", f)
 		}
+	}
+}
+
+// readUntilClosedWithoutRestart reads frames like readUntilClosed, and fails
+// on a PING or a GOAWAY reserving the whole stream ID space: the graceful
+// shutdown must not start over.
+func (c *manualPingH2CConn) readUntilClosedWithoutRestart(t *testing.T, streamIDs ...uint32) {
+	for {
+		f, err := c.framer.ReadFrame()
+		if err != nil {
+			require.ErrorIs(t, err, io.EOF, "the server must close the connection")
+			return
+		}
+		switch f := f.(type) {
+		case *http2.GoAwayFrame:
+			assert.NotEqual(t, uint32(math.MaxInt32), f.LastStreamID, "the graceful shutdown started over")
+		case *http2.PingFrame:
+			assert.True(t, f.IsAck(), "the graceful shutdown started over: unexpected %v", f)
+		}
+		for _, id := range streamIDs {
+			assert.NotEqual(t, id, f.Header().StreamID, "unexpected frame %v", f)
+		}
+	}
+}
+
+// awaitListenerClosed waits until the inbound listening on addr refuses new
+// connections: its Stop began.
+func awaitListenerClosed(t *testing.T, addr string) {
+	require.Eventually(t, func() bool {
+		conn, err := net.Dial("tcp", addr)
+		if err == nil {
+			_ = conn.Close()
+		}
+		return err != nil
+	}, 5*testtime.Second, testtime.Millisecond, "Stop must close the listener")
+}
+
+// awaitStopped waits for Stop, which must succeed, to return on stopErr.
+func awaitStopped(t *testing.T, stopErr <-chan error) {
+	select {
+	case err := <-stopErr:
+		require.NoError(t, err, "Stop must succeed once the connection closed")
+	case <-time.After(5 * testtime.Second):
+		require.FailNow(t, "Stop did not return after the connection closed")
 	}
 }
 
