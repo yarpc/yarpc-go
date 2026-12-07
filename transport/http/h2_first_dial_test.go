@@ -304,7 +304,7 @@ func TestH2FirstDialCreatesOnePoolForConcurrentRequests(t *testing.T) {
 }
 
 // Releasing the peer while its first dial is running fails the requests that
-// are waiting for it, and the dial goroutine ends.
+// are waiting for it, as released, and the dial goroutine ends.
 func TestH2FirstDialReleasedPeerFailsWaiters(t *testing.T) {
 	f := newFirstDialFixture(t)
 	errs := make(chan error, 4)
@@ -321,12 +321,83 @@ func TestH2FirstDialReleasedPeerFailsWaiters(t *testing.T) {
 	for range cap(errs) {
 		select {
 		case err := <-errs:
-			assert.Error(t, err)
+			assert.ErrorIs(t, err, errH2PeerReleased)
 		case <-time.After(10 * time.Second):
 			t.Fatal("a request kept waiting for a dial of a peer that was released")
 		}
 	}
 	assert.Nil(t, f.peer.h2Dialing.Load())
+}
+
+// A request that is waiting for the first dial when its peer is released is
+// told so: Unavailable, caused by errH2PeerReleased, which is what keeps the
+// outbound from marking the released peer disconnected.
+func TestH2PeerSenderTellsAWaiterThatItsPeerWasReleased(t *testing.T) {
+	f := newFirstDialFixture(t)
+	req, err := http.NewRequest(http.MethodGet, f.url, nil)
+	require.NoError(t, err)
+	errc := make(chan error, 1)
+	go func() {
+		_, err := (&h2PeerSender{peer: f.peer}).Do(req)
+		errc <- err
+	}()
+	f.waitForDials(t, 1)
+
+	f.peer.Release()
+
+	select {
+	case err := <-errc:
+		require.Error(t, err)
+		assert.Equal(t, yarpcerrors.CodeUnavailable, yarpcerrors.FromError(err).Code())
+		assert.ErrorIs(t, err, errH2PeerReleased)
+	case <-time.After(10 * time.Second):
+		t.Fatal("a request kept waiting for a dial of a peer that was released")
+	}
+}
+
+// If the transport is stopping when the pool ends the first dial, the requests
+// that were waiting for it are told that.
+func TestH2FirstDialTransportStopFailsWaitersAsStopping(t *testing.T) {
+	f := newFirstDialFixture(t)
+	f.tr.lock.Lock()
+	f.tr.peers[peerKey{identifier: f.peer.addr}] = f.peer
+	f.tr.lock.Unlock()
+	errs := make(chan error, 4)
+	for range cap(errs) {
+		go func() {
+			_, err := f.peer.h2Sender(context.Background())
+			errs <- err
+		}()
+	}
+	f.waitForDials(t, 1)
+
+	f.tr.stopPeerH2Pools()
+
+	for range cap(errs) {
+		select {
+		case err := <-errs:
+			assert.ErrorIs(t, err, errH2TransportStopping)
+		case <-time.After(10 * time.Second):
+			t.Fatal("a request kept waiting for a dial after the transport stopped its pools")
+		}
+	}
+}
+
+// A request whose own deadline passes while it waits for the first dial gets an
+// Unavailable error that is caused by the context error, not one that only
+// mentions it, so callers can tell the two apart.
+func TestH2PeerSenderKeepsTheContextErrorOfAWaiter(t *testing.T) {
+	f := newFirstDialFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.url, nil)
+	require.NoError(t, err)
+
+	_, err = (&h2PeerSender{peer: f.peer}).Do(req)
+
+	require.Error(t, err)
+	assert.Equal(t, yarpcerrors.CodeUnavailable, yarpcerrors.FromError(err).Code())
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 // The lock around pool creation is for creating the pool only: a request on a

@@ -157,7 +157,7 @@ func (s *h2PeerSender) Do(req *http.Request) (*http.Response, error) {
 					"HTTP/2 peer %q was released: %w", s.peer.addr, err)
 			default:
 				return nil, yarpcerrors.Newf(yarpcerrors.CodeUnavailable,
-					"no HTTP/2 connection available for peer %q: %v", s.peer.addr, err)
+					"no HTTP/2 connection available for peer %q: %w", s.peer.addr, err)
 			}
 		}
 

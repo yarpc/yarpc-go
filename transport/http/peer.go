@@ -260,12 +260,36 @@ func (p *httpPeer) dialFirstH2Conn(pool *connpool.Pool[*http2.ClientConn], dial 
 		if _, dial.err = pool.AddConn(); dial.err == nil {
 			p.countH2ActivePeer()
 			p.startH2Monitor(pool)
+		} else {
+			dial.err = p.h2DialError(dial.err)
 		}
 	}
 	// Clear the dial before announcing it, so a request that finds it
 	// finished never takes its outcome for the next attempt's.
 	p.h2Dialing.CompareAndSwap(dial, nil)
 	close(dial.done)
+}
+
+// h2DialError returns the error the requests waiting for the first dial are
+// given when it failed with err. Releasing the peer, or stopping the transport,
+// stops the pool, which cuts the dial short with the pool's context error. The
+// requests are told why instead, as a request that finds the peer released or
+// the transport stopping is (see errH2PeerReleased and errH2TransportStopping),
+// so that they are not taken for requests that lost their connection. Any other
+// failure is returned as it is.
+func (p *httpPeer) h2DialError(err error) error {
+	select {
+	case <-p.released:
+		return errH2PeerReleased
+	default:
+	}
+	p.transport.lock.Lock()
+	stopping := p.transport.h2PoolsStopping
+	p.transport.lock.Unlock()
+	if stopping {
+		return errH2TransportStopping
+	}
+	return err
 }
 
 // startH2Monitor starts the pool's scaling monitor (scale-down, idle cleanup,
