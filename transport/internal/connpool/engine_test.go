@@ -441,6 +441,51 @@ func TestScaler_StopDuringAParallelRoundWaitsForEveryDial(t *testing.T) {
 	assert.EqualValues(t, 0, atomic.LoadInt32(&p.isScaling))
 }
 
+// Stopping the pool cuts the dials of a round short. The destination did not
+// refuse them, so the round is not a failed one: it starts no backoff, bumps no
+// counter and logs no warning.
+func TestScaler_StopDuringARoundIsNotAFailedRound(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	r := &dialRecorder{}
+	p, shared := newRecordedPool(t, engineConfig(), r, 1)
+	p.Logger = zap.New(core)
+	p.LogPrefix = "grpc"
+	conn := p.LoadConns()[0]
+	r.gate = make(chan struct{}) // the dials after the first block until the pool stops
+	setLoad(conn, 600)
+
+	p.TryScaleUp(conn)
+	require.Eventually(t, func() bool { return r.inFlight.Load() == maxParallelDials }, 5*time.Second, time.Millisecond)
+
+	p.Stop()
+
+	waitStopped(t, p)
+	assert.False(t, p.inScaleUpBackoff())
+	assert.EqualValues(t, 0, p.scaleUpFailures.Load())
+	assert.EqualValues(t, 0, shared.scaleUpBackoffsTotal.Load(), "a shutdown is not a failed round of dials")
+	assert.Empty(t, logs.FilterMessage("grpc: failed to scale up connection pool").All())
+}
+
+// The same holds for the dial that fills the pool up to MinConnections.
+func TestScaler_StopDuringMinFillIsNotAFailedDial(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	r := &dialRecorder{gate: make(chan struct{})} // every dial blocks until the pool stops
+	p, shared := newRecordedPool(t, engineConfig(), r, 0)
+	p.Logger = zap.New(core)
+	p.LogPrefix = "grpc"
+
+	p.TryScaleUp(nil) // below MinConnections, so a round dials to fill the pool
+	require.Eventually(t, func() bool { return r.inFlight.Load() == 1 }, 5*time.Second, time.Millisecond)
+
+	p.Stop()
+
+	waitStopped(t, p)
+	assert.False(t, p.inScaleUpBackoff())
+	assert.EqualValues(t, 0, p.scaleUpFailures.Load())
+	assert.EqualValues(t, 0, shared.scaleUpBackoffsTotal.Load(), "a shutdown is not a failed dial")
+	assert.Empty(t, logs.FilterMessage("grpc: failed to fill connection pool to minConnections").All())
+}
+
 func TestScaler_ConnectionsDialedAfterStopAreClosed(t *testing.T) {
 	// Dials that finish after the pool has stopped hand over connections the
 	// pool cannot use; none may leak.

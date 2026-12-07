@@ -228,6 +228,11 @@ func (p *Pool[T]) fillToMinConnections() {
 			break
 		}
 		if _, err := p.AddConn(); err != nil {
+			if p.ctx.Err() != nil {
+				// The pool is stopping and cut the dial short; the destination
+				// did not refuse it.
+				return
+			}
 			backoff := p.noteDialFailure()
 			p.Logger.Warn(p.LogPrefix+": failed to fill connection pool to minConnections",
 				zap.String("peer", p.ID),
@@ -676,7 +681,9 @@ func (p *Pool[T]) dialConns(n int, leastLoadedConn *Wrapper[T], threshold int32)
 			zap.Int32("scale_up_threshold", threshold),
 			zap.Int("total_connections", p.connectionCount()))
 	}
-	if firstErr != nil {
+	// A dial that fails because the pool is stopping was cut short, not
+	// refused: it is not a failed round, and not worth a warning.
+	if firstErr != nil && p.ctx.Err() == nil {
 		var backoff time.Duration
 		if opened == 0 {
 			backoff = p.noteDialFailure()
