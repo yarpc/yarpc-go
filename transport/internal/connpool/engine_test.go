@@ -415,11 +415,12 @@ func TestScaler_TryScaleUpTotalFailureBacksOffOnce(t *testing.T) {
 	assert.EqualValues(t, 1, p.scaleUpFailures.Load(), "eight failed dials are one failed round")
 	assert.True(t, p.inScaleUpBackoff())
 
-	// During the backoff nothing is dialed, however much load there is.
+	// During the backoff nothing is dialed, however much load there is. A round
+	// started by mistake holds the scale-up slot until it has dialed.
 	for range 100 {
 		p.TryScaleUp(conn)
 	}
-	time.Sleep(20 * time.Millisecond)
+	waitScalingDone(t, p)
 	assert.EqualValues(t, 1+maxParallelDials, r.calls.Load())
 }
 

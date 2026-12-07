@@ -215,8 +215,8 @@ func TestScaler_TryScaleUpBacksOffAfterFailedDial(t *testing.T) {
 	for range 1000 {
 		p.TryScaleUp(conn)
 	}
-	// A worker started by mistake would have dialed by now.
-	time.Sleep(20 * time.Millisecond)
+	// A round started by mistake holds the scale-up slot until it has dialed.
+	waitScalingDone(t, p)
 
 	assert.EqualValues(t, 2, calls.Load(), "no dial while backing off")
 	assert.EqualValues(t, 1, p.scaleUpFailures.Load())
@@ -280,7 +280,7 @@ func TestScaler_TryScaleUpGateAppliesToMinConnectionFill(t *testing.T) {
 	for range 1000 {
 		p.TryScaleUp(nil)
 	}
-	time.Sleep(20 * time.Millisecond)
+	waitScalingDone(t, p)
 
 	assert.Equal(t, dialed, calls.Load(), "no fill dial while backing off")
 }
@@ -476,10 +476,9 @@ func TestScaler_BackoffWithNothingToReactivateStartsNoRound(t *testing.T) {
 	for range 100 {
 		p.TryScaleUp(p.LoadConns()[0])
 	}
-	time.Sleep(20 * time.Millisecond)
+	waitScalingDone(t, p)
 
 	assert.Equal(t, dialsBefore, dials.Load(), "no round may start while backing off with nothing to reuse")
-	assert.Equal(t, int32(0), atomic.LoadInt32(&p.isScaling))
 
 	// Nor does the call start a goroutine to find that out, which would cost
 	// every request over the threshold one for as long as the backoff lasts.
