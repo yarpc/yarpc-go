@@ -27,6 +27,7 @@ package http
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
@@ -518,6 +519,104 @@ func TestInboundHTTP1IdleClose(t *testing.T) {
 			assert.ErrorIs(t, err, io.EOF, "the inbound must close the idle connection")
 			assert.GreaterOrEqual(t, time.Since(start), h2cIdleTimeout*9/10,
 				"the inbound closed the connection before the idle timeout")
+		})
+	}
+}
+
+// TestInboundH2CUpgradeIdleClose lets an h2c connection upgraded from
+// HTTP/1.1 go idle: the HTTP/2 shutdown helper does not track it, as it does
+// not start with the client preface, so x/net/http2 must still close it once
+// idle for IdleTimeout, or else ReadTimeout, with its single GOAWAY, and leave
+// it open without either.
+func TestInboundH2CUpgradeIdleClose(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		opts      []InboundOption
+		wantClose bool
+	}{
+		{name: "IdleTimeout", opts: []InboundOption{IdleTimeout(h2cIdleTimeout)}, wantClose: true},
+		{name: "ReadTimeout", opts: []InboundOption{ReadTimeout(h2cIdleTimeout)}, wantClose: true},
+		{name: "no timeout"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inbound, h := startBlockingInbound(t, tt.opts...)
+			h.releaseAll()
+			addr := inbound.Addr().String()
+			conn, err := net.Dial("tcp", addr)
+			require.NoError(t, err, "failed to dial %v", addr)
+			t.Cleanup(func() { _ = conn.Close() })
+			require.NoError(t, conn.SetDeadline(time.Now().Add(10*testtime.Second)))
+
+			var req bytes.Buffer
+			fmt.Fprintf(&req, "POST / HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: \r\nContent-Length: %d\r\n", addr, len("payload"))
+			for k, v := range h2cRequestHeaders("block") {
+				fmt.Fprintf(&req, "%s: %s\r\n", k, v)
+			}
+			req.WriteString("\r\npayload")
+			req.WriteString(http2.ClientPreface)
+			require.NoError(t, http2.NewFramer(&req, nil).WriteSettings())
+			_, err = conn.Write(req.Bytes())
+			require.NoError(t, err, "failed to write the request")
+			r := bufio.NewReader(conn)
+			res, err := http.ReadResponse(r, &http.Request{Method: http.MethodPost})
+			require.NoError(t, err, "failed to read the response")
+			require.Equal(t, http.StatusSwitchingProtocols, res.StatusCode, "must upgrade to h2c")
+
+			// The response to the upgraded request is on stream 1.
+			fr := http2.NewFramer(conn, r)
+			var body []byte
+			for ended := false; !ended; {
+				f, err := fr.ReadFrame()
+				require.NoError(t, err, "failed to read the response")
+				switch f := f.(type) {
+				case *http2.SettingsFrame:
+					if !f.IsAck() {
+						require.NoError(t, fr.WriteSettingsAck())
+					}
+				case *http2.HeadersFrame:
+					ended = f.StreamEnded()
+				case *http2.DataFrame:
+					body = append(body, f.Data()...)
+					ended = f.StreamEnded()
+				case *http2.GoAwayFrame:
+					require.Fail(t, "GOAWAY before the end of the response")
+				}
+			}
+			assert.Equal(t, "payload", string(body), "unexpected body")
+			h.awaitEntered(t)
+			start := time.Now()
+
+			if !tt.wantClose {
+				require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*h2cIdleTimeout)))
+				f, err := fr.ReadFrame()
+				var netErr net.Error
+				if assert.ErrorAs(t, err, &netErr, "without a timeout, the inbound must not close an idle connection, got %v", f) {
+					assert.True(t, netErr.Timeout(), "without a timeout, the inbound must not close an idle connection")
+				}
+				return
+			}
+			for {
+				f, err := fr.ReadFrame()
+				require.NoError(t, err, "the inbound must send a GOAWAY before closing the idle connection")
+				if ga, ok := f.(*http2.GoAwayFrame); ok {
+					assert.Equal(t, http2.ErrCodeNo, ga.ErrCode)
+					assert.Equal(t, uint32(1), ga.LastStreamID)
+					break
+				}
+				require.IsType(t, &http2.SettingsFrame{}, f, "unexpected frame")
+			}
+			assert.GreaterOrEqual(t, time.Since(start), h2cIdleTimeout*9/10,
+				"the inbound closed the connection before the idle timeout")
+			for {
+				f, err := fr.ReadFrame()
+				if err != nil {
+					assert.ErrorIs(t, err, io.EOF, "the inbound must close the idle connection")
+					break
+				}
+				require.IsType(t, &http2.SettingsFrame{}, f, "unexpected frame after the GOAWAY")
+			}
 		})
 	}
 }
