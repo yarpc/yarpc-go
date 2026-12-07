@@ -475,7 +475,7 @@ func (p *Pool[T]) CleanupIdleConns() {
 // over budget and the pool needs to grow. How many more connections the load
 // calls for is worked out from the requests in flight (see connsNeeded). The
 // goroutine first reactivates idle connections to meet that, avoiding dials,
-// and dials the rest, in parallel and up to maxParallelDials at a time,
+// and dials the rest, in parallel and at most maxParallelDials in a round,
 // subject to the MaxConnections cap. New connections are published as soon as
 // they are dialed, and count toward what the pool has while they connect (see
 // connsNeeded). After a failed round of dials it stays away from dialing for a
@@ -613,8 +613,10 @@ func (p *Pool[T]) TryScaleUp(leastLoadedConn *Wrapper[T]) {
 // Every active connection counts, including one that is still connecting: it
 // is capacity on its way, and not counting it would dial again for the same
 // load on the next trigger, while the connections dialed for it are still
-// coming up. The result is zero or less when the connections the pool has cover
-// the load. A threshold under two streams per connection cannot be sized
+// coming up. A connection that stays not ready is left to its transport, which
+// keeps retrying it (grpc-go reconnects with its own backoff), and is not
+// replaced here. The result is zero or less when the connections the pool has
+// cover the load. A threshold under two streams per connection cannot be sized
 // against, and asks for one.
 func (p *Pool[T]) connsNeeded(cfg Config) int {
 	// A connection asks for another one once it holds the threshold's worth of

@@ -61,7 +61,11 @@ type Config struct {
 	ScalingMonitorInterval time.Duration
 }
 
-// maxParallelDials bounds how many connections one scale-up dials at once.
+// maxParallelDials bounds how many connections one round of a scale-up dials,
+// in parallel. It is not a limit on how many connections are connecting at the
+// same time: when Dial returns before the connection is up, as gRPC's does, a
+// round ends at once and the next trigger can start another. What bounds the
+// total is what the load calls for (see connsNeeded) and MaxConnections.
 const maxParallelDials = 8
 
 // Pool manages a dynamically-scaled set of connections of type T for a
