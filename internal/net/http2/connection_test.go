@@ -29,6 +29,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -815,17 +816,27 @@ type h2Pipe struct {
 	helper *recordingHelper
 	client net.Conn
 	fr     *xhttp2.Framer
+	served syncBuffer // what the HTTP/2 server read from tc
 }
 
 func newH2Pipe(t *testing.T, frames ...[]byte) *h2Pipe {
+	return newH2PipeWith(t, nil, frames...)
+}
+
+// newH2PipeWith is newH2Pipe, with setUp customizing the [TrackedConn]
+// before it reads anything, if not nil.
+func newH2PipeWith(t *testing.T, setUp func(*TrackedConn), frames ...[]byte) *h2Pipe {
 	server, client := net.Pipe()
 	p := &h2Pipe{helper: &recordingHelper{}, client: client, fr: xhttp2.NewFramer(nil, client)}
 	p.tc = newTrackedConn(server, p.helper.TrackConnection).(*TrackedConn)
+	if setUp != nil {
+		setUp(p.tc)
+	}
 
 	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
-		_, _ = io.Copy(io.Discard, p.tc) // reads as the HTTP/2 server would
+		_, _ = io.Copy(&p.served, p.tc) // reads as the HTTP/2 server would
 	}()
 	t.Cleanup(func() {
 		_ = client.Close()
@@ -841,6 +852,24 @@ func newH2Pipe(t *testing.T, frames ...[]byte) *h2Pipe {
 	require.NoError(t, err)
 	require.IsType(t, &xhttp2.SettingsFrame{}, f)
 	return p
+}
+
+// syncBuffer is a [bytes.Buffer] safe for concurrent use.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]byte(nil), b.buf.Bytes()...)
 }
 
 func (p *h2Pipe) send(t *testing.T, frames ...[]byte) {

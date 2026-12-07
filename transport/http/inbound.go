@@ -389,16 +389,35 @@ func (i *Inbound) start() error {
 	}
 
 	i.server.Handler = httpHandler
+	idleTimeout := i.h2cIdleTimeout()
 	if i.disableHTTP2 {
 		// Cannot enable shutdown helper if HTTP/2 is disabled
 		i.disableHTTP2ShutdownHelper = true
 	} else {
 		h2s := &http2.Server{}
-		i.server.Handler = newBufferedH2CHandler(i.server.Handler, h2s)
 		err := http2.ConfigureServer(i.server.Server, h2s)
 		if err != nil {
 			return fmt.Errorf("failed to configure HTTP/2 server: %w", err)
 		}
+		var noIdleCloseH2S *http2.Server
+		if idleTimeout > 0 {
+			// The shutdown helper closes the idle h2c connections it tracks,
+			// gracefully: x/net/http2 must not close them itself. It still
+			// closes the others: upgraded from HTTP/1.1, or not tracked.
+			// The copy shares the internal state of h2s, with which
+			// i.server.Shutdown reaches the connections that h2s serves.
+			copied := *h2s
+			copied.IdleTimeout = xNetTimeoutValue
+			noIdleCloseH2S = &copied
+			connState := i.server.ConnState
+			i.server.ConnState = func(conn net.Conn, state http.ConnState) {
+				if connState != nil {
+					connState(conn, state)
+				}
+				h2cConnState(conn, state)
+			}
+		}
+		i.server.Handler = newBufferedH2CHandler(i.server.Handler, h2s, noIdleCloseH2S)
 	}
 
 	addr := i.addr
@@ -411,7 +430,7 @@ func (i *Inbound) start() error {
 		return err
 	}
 	if !i.disableHTTP2ShutdownHelper {
-		i.shutdownHelper = intneth2.NewShutdownHelper()
+		i.shutdownHelper = intneth2.NewShutdownHelper(intneth2.IdleTimeout(idleTimeout))
 		listener = intneth2.WrapListener(listener, i.shutdownHelper)
 	}
 
@@ -441,6 +460,20 @@ func (i *Inbound) start() error {
 		i.logger.Warn("no procedures specified for HTTP inbound")
 	}
 	return nil
+}
+
+// h2cIdleTimeout returns how long h2c connections may stay idle, if the
+// HTTP/2 shutdown helper closes them once idle, gracefully, or 0: as long as
+// x/net/http2 lets them, IdleTimeout or else ReadTimeout, if the inbound
+// serves h2c with the helper. The helper is not given TLS connections.
+func (i *Inbound) h2cIdleTimeout() time.Duration {
+	if i.disableHTTP2 || i.disableHTTP2ShutdownHelper || i.tlsMode != yarpctls.Disabled {
+		return 0
+	}
+	if i.server.IdleTimeout != 0 {
+		return max(i.server.IdleTimeout, 0)
+	}
+	return max(i.server.ReadTimeout, 0)
 }
 
 // Stop the inbound using Shutdown.

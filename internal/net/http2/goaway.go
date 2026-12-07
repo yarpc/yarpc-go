@@ -123,7 +123,8 @@ func (s *frameScanner) atBoundary() bool {
 	return s.n == 0 && s.skip == 0 && !s.inHeaderBlock
 }
 
-// frameRead handles a fully read HTTP/2 frame.
+// frameRead handles a fully read HTTP/2 frame, which started at start in
+// what Read read.
 // It updates the last stream ID, and notes the PING ACK, which the next Read
 // signals: the reader may read ahead, as a [bufio.Reader] does, so the HTTP/2
 // server may not have processed the frames read with the ACK yet. The reader
@@ -131,18 +132,26 @@ func (s *frameScanner) atBoundary() bool {
 // only once it processed the previous one: by then, it has seen every stream
 // the client opened before the ACK. The HTTP/2 server of x/net/http2 before
 // Go 1.27 drops streams it has not seen once its own GOAWAY is queued.
-func (tc *TrackedConn) frameRead(_ int, frame []byte) {
+// Closing once idle, it notes where the PING ACK ends, for Read to inject the
+// GOAWAY there: see closeIdle. The last stream ID is final from then on.
+func (tc *TrackedConn) frameRead(start int, frame []byte) {
 	switch xhttp2.FrameType(frame[3]) {
 	case xhttp2.FrameHeaders:
-		if id := binary.BigEndian.Uint32(frame[5:]) & maxStreamID; id%2 == 1 {
+		if id := binary.BigEndian.Uint32(frame[5:]) & maxStreamID; id%2 == 1 && !tc.injected {
 			tc.idMu.Lock()
 			tc.lastStreamID = max(id, tc.lastStreamID)
 			tc.idMu.Unlock()
 		}
+	case xhttp2.FrameSettings:
+		tc.sawSettings = true
 	case xhttp2.FramePing:
 		if xhttp2.Flags(frame[4]).Has(xhttp2.FlagPingAck) &&
 			len(frame) == frameHeaderLen+len(pingData) && [8]byte(frame[frameHeaderLen:]) == pingData {
 			tc.ackRead = true
+			if tc.idle.closing.Load() && !tc.injected {
+				tc.injectAt = start + len(frame)
+				tc.markInjected()
+			}
 		}
 	}
 }
