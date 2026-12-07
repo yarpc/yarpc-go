@@ -527,17 +527,17 @@ func callOutbound(out *Outbound, timeout time.Duration) error {
 // as a client timeout when its deadline passes.
 func TestH2FirstDialOutboundCallReturnsAtItsDeadline(t *testing.T) {
 	server := newH2TestServer(nil)
-	defer server.Close()
+	t.Cleanup(server.Close)
 	d := newGatedDialer()
-	defer d.release()
+	t.Cleanup(d.release)
 	tr := NewTransport(DialContext(d.dial))
 	out := tr.NewSingleOutbound("http://"+strings.TrimPrefix(server.URL, "http://"), UseHTTP2())
 	require.NoError(t, tr.Start())
 	require.NoError(t, out.Start())
-	defer func() {
+	t.Cleanup(func() {
 		assert.NoError(t, out.Stop())
 		assert.NoError(t, tr.Stop())
-	}()
+	})
 
 	start := time.Now()
 	err := callOutbound(out, 50*time.Millisecond)
@@ -557,7 +557,7 @@ func TestH2FirstDialOutboundCallReturnsAtItsDeadline(t *testing.T) {
 // would fail the run).
 func TestH2FirstDialStopWhileDialing(t *testing.T) {
 	server := newH2TestServer(nil)
-	defer server.Close()
+	t.Cleanup(server.Close)
 	d := newGatedDialer() // never released
 	tr := NewTransport(DialContext(d.dial))
 	out := tr.NewSingleOutbound("http://"+strings.TrimPrefix(server.URL, "http://"), UseHTTP2())
