@@ -1,0 +1,234 @@
+// Copyright (c) 2026 Uber Technologies, Inc.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+// Package http2 provides functionality useful for HTTP/2 transport.
+// This source file contains how a [TrackedConn] closes once idle.
+package http2
+
+import (
+	"errors"
+	"net/http"
+	"os"
+	"sync/atomic"
+	"time"
+)
+
+// States of the GOAWAY that a [TrackedConn] closing once idle injects into
+// what the HTTP/2 server reads.
+const (
+	injectNone   int32 = iota // Not wanted yet.
+	injectWanted              // Wanted at the next frame boundary: the PING ACK did not come in time.
+	injectDone                // Injected; final state.
+)
+
+var (
+	// clientGoAway is the GOAWAY that a [TrackedConn] closing once idle
+	// injects, as if the client sent it: it opened no stream for the client
+	// to push.
+	clientGoAway = goAwayFrame(0)
+
+	// aLongTimeAgo is a read deadline that makes a Read return at once.
+	aLongTimeAgo = time.Unix(1, 0)
+)
+
+// idleState is the state of a [TrackedConn] closing once idle.
+type idleState struct {
+	timer    *time.Timer   // fires once idle for the idle timeout; set once tracked, under lmu
+	active   atomic.Bool   // the HTTP/2 server has open streams, as it last reported
+	closing  atomic.Bool   // closeIdle started
+	inject   atomic.Int32  // injectNone, then injectWanted, then injectDone
+	injected chan struct{} // closed once the reader injected the GOAWAY
+}
+
+// setUpIdleClose readies tc to close once idle for its idle timeout, once
+// the HTTP/2 server reports the connection idle: see ConnState.
+// Note: only thread-safe if tc.lmu is held, while tracking tc.
+func (tc *TrackedConn) setUpIdleClose() {
+	tc.idle.injected = make(chan struct{})
+	tc.idle.timer = time.AfterFunc(tc.idleTimeout, tc.closeIdle)
+	tc.idle.timer.Stop()
+}
+
+// ClosesOnceIdle reports whether tc closes gracefully once idle: tracked, with
+// an idle timeout > 0. The HTTP/2 server serving tc must then report changes
+// of state to ConnState, and must not close it once idle itself.
+func (tc *TrackedConn) ClosesOnceIdle() bool {
+	tc.lmu.Lock()
+	defer tc.lmu.Unlock()
+	return tc.idle.timer != nil
+}
+
+// ConnState lets tc close gracefully once idle for its idle timeout, if > 0:
+// the HTTP/2 server serving tc must report every change of state of the
+// connection, as it does to [net/http.Server.ConnState], and must not close
+// it once idle itself. Only [net/http.StateActive] and [net/http.StateIdle]
+// matter: an HTTP/2 connection is idle while it has no open stream.
+func (tc *TrackedConn) ConnState(state http.ConnState) {
+	if tc.idleTimeout <= 0 {
+		return // not closing once idle
+	}
+	switch state {
+	case http.StateActive:
+		tc.idle.active.Store(true)
+		tc.lmu.Lock()
+		if tc.idle.timer != nil {
+			tc.idle.timer.Stop()
+		}
+		tc.lmu.Unlock()
+	case http.StateIdle:
+		tc.idle.active.Store(false)
+		tc.lmu.Lock()
+		if tc.idle.timer != nil && !tc.isClosed() && !tc.idle.closing.Load() {
+			tc.idle.timer.Reset(tc.idleTimeout)
+		}
+		tc.lmu.Unlock()
+	}
+}
+
+// closeIdle closes tc gracefully once idle for its idle timeout, as RFC 9113
+// §6.8 describes: a GOAWAY with last stream ID 2^31-1 and a PING, then, once
+// the client acknowledges the PING, a GOAWAY with the last stream ID read by
+// then.
+//
+// The HTTP/2 server must write the second GOAWAY itself, so that it stops
+// serving the streams that the GOAWAY leaves out. So the reader injects a
+// GOAWAY into what it reads, right after the PING ACK, as if the client sent
+// it: the HTTP/2 server then shuts the connection down gracefully, as it does
+// once idle itself. It writes a GOAWAY with the last stream it read, which
+// takes the place of the second GOAWAY (see frameWrite), serves the streams
+// left, and closes the connection.
+//
+// If the PING ACK does not come in time, the reader injects the GOAWAY at
+// the next frame boundary, which it wakes up for. If it never gets to one,
+// with no stream open, tc writes the second GOAWAY itself, and closes.
+func (tc *TrackedConn) closeIdle() {
+	if tc.idle.active.Load() || !tc.idle.closing.CompareAndSwap(false, true) {
+		return
+	}
+	if tc.advance(goAwayFirst) != nil {
+		return
+	}
+	select {
+	case <-tc.pingAcked:
+	case <-tc.closed:
+		return
+	case <-time.After(pingAckTimeout):
+	}
+
+	// Unless injected right after the PING ACK already.
+	if tc.idle.inject.CompareAndSwap(injectNone, injectWanted) {
+		tc.wakeReader()
+	}
+	for {
+		select {
+		case <-tc.idle.injected:
+			return
+		case <-tc.closed:
+			return
+		case <-time.After(pingAckTimeout):
+		}
+		if !tc.idle.active.Load() {
+			// The client stopped in the middle of a frame, with no stream
+			// open: no need to wait for the end of it.
+			_ = tc.advance(goAwaySecond)
+			_ = tc.Close()
+			return
+		}
+		tc.wakeReader()
+	}
+}
+
+// readInjected reads what the reader must read before reading the
+// connection again, if anything: the injected GOAWAY, then what was read
+// after the PING ACK that it follows. If closeIdle wants the GOAWAY injected
+// at the next frame boundary, and this is one, it injects it.
+func (tc *TrackedConn) readInjected(b []byte) (int, bool) {
+	if tc.idle.injected == nil {
+		return 0, false // not closing once idle
+	}
+	switch {
+	case len(tc.injecting) > 0:
+		n := copy(b, tc.injecting)
+		tc.injecting = tc.injecting[n:]
+		return n, true
+	case len(tc.held) > 0:
+		n := copy(b, tc.held) // scanned with the PING ACK already
+		if tc.held = tc.held[n:]; len(tc.held) == 0 {
+			tc.held = nil
+		}
+		return n, true
+	case tc.idle.inject.Load() == injectWanted:
+		tc.unwake()
+		// The HTTP/2 server fails the connection if the first frame is not
+		// the client's SETTINGS.
+		if !tc.sawSettings || !tc.rscan.atBoundary() {
+			return 0, false
+		}
+		tc.markInjected()
+		n := copy(b, clientGoAway)
+		tc.injecting = clientGoAway[n:]
+		return n, true
+	}
+	return 0, false
+}
+
+// markInjected notes that the reader injected the GOAWAY, or is about to,
+// so that the last stream ID does not change from then on: the HTTP/2 server
+// does not serve streams read after it.
+// Note: only used by the goroutine reading.
+func (tc *TrackedConn) markInjected() {
+	tc.injected = true
+	tc.idle.inject.Store(injectDone)
+	close(tc.idle.injected)
+	tc.unwake()
+}
+
+// wakeReader makes a Read waiting on the connection return, so that the
+// reader injects the GOAWAY: see readInjected.
+func (tc *TrackedConn) wakeReader() {
+	tc.dmu.Lock()
+	defer tc.dmu.Unlock()
+	if !tc.waking.Swap(true) {
+		_ = tc.conn.SetReadDeadline(aLongTimeAgo)
+	}
+}
+
+// unwake restores the read deadline that wakeReader replaced.
+func (tc *TrackedConn) unwake() {
+	if !tc.waking.Load() {
+		return
+	}
+	tc.dmu.Lock()
+	defer tc.dmu.Unlock()
+	if tc.waking.Swap(false) {
+		_ = tc.conn.SetReadDeadline(tc.readDeadline)
+	}
+}
+
+// woken reports whether a Read of the connection that returned n and err
+// only did as wakeReader woke it, in which case it restores the read
+// deadline, for the reader to read again.
+func (tc *TrackedConn) woken(n int, err error) bool {
+	if n > 0 || err == nil || !tc.waking.Load() || !errors.Is(err, os.ErrDeadlineExceeded) {
+		return false
+	}
+	tc.unwake()
+	return true
+}

@@ -51,13 +51,21 @@ type TrackedConn struct {
 	conn    net.Conn
 	trackFn ConnectionTrackerFunc
 
-	// Only used by the goroutine reading.
-	sniffed   int  // bytes of the HTTP/2 client preface read so far
-	untracked bool // not HTTP/2 with prior knowledge, or not tracked
-	rscan     frameScanner
-	ackRead   bool // the PING ACK was read, but pingAcked is only closed on the next Read
+	// Set on creation, by the listener.
+	idleTimeout time.Duration // closes gracefully once idle for that long, if > 0: see ConnState
 
-	lmu     sync.Mutex // serializes the end of tracking with Close; protects untrack
+	// Only used by the goroutine reading.
+	sniffed     int  // bytes of the HTTP/2 client preface read so far
+	untracked   bool // not HTTP/2 with prior knowledge, or not tracked
+	rscan       frameScanner
+	ackRead     bool   // the PING ACK was read, but pingAcked is only closed on the next Read
+	sawSettings bool   // the client's SETTINGS frame, its first, was read
+	injected    bool   // the GOAWAY was injected: lastStreamID is final
+	injectAt    int    // where the PING ACK that the GOAWAY is injected after ends, in what Read read, if > 0
+	injecting   []byte // what is left to read of the injected GOAWAY
+	held        []byte // what was read after the PING ACK, to read after the injected GOAWAY
+
+	lmu     sync.Mutex // serializes the end of tracking with Close; protects untrack and idle.timer
 	untrack func()
 	tracked atomic.Bool
 
@@ -69,6 +77,12 @@ type TrackedConn struct {
 	ackOnce      sync.Once
 	closed       chan struct{}
 	closeOnce    sync.Once
+
+	idle idleState // closing once idle: only set up once tracked, if idleTimeout > 0
+
+	dmu          sync.Mutex  // serializes changes of the read deadline with waking the reader; protects readDeadline
+	readDeadline time.Time   // the read deadline last set, which waking the reader replaces until it woke
+	waking       atomic.Bool // the read deadline is in the past, to wake the reader: see wakeReader
 
 	wmu              sync.Mutex // serializes writes, so frames go between frames; protects the next fields
 	wscan            frameScanner
@@ -104,6 +118,9 @@ func (tc *TrackedConn) track() bool {
 	closed := tc.isClosed()
 	if !closed {
 		tc.untrack = untrack
+		if untrack != nil && tc.idleTimeout > 0 {
+			tc.setUpIdleClose()
+		}
 	}
 	tc.lmu.Unlock()
 	if untrack == nil || closed {
@@ -140,15 +157,27 @@ func (tc *TrackedConn) isClosed() bool {
 
 // Read implements the [net.Conn] interface for [TrackedConn].
 // It sniffs the HTTP/2 client preface to only track HTTP/2 connections, then frame headers.
+// To close once idle, it may also inject a GOAWAY frame into what it reads: see closeIdle.
 func (tc *TrackedConn) Read(b []byte) (n int, err error) {
 	if tc.ackRead {
 		// The reader consumed what it read with the PING ACK: see frameRead.
 		tc.ackRead = false
 		tc.ackOnce.Do(func() { close(tc.pingAcked) })
 	}
-	n, err = tc.conn.Read(b)
 	if tc.untracked {
-		return n, err
+		return tc.conn.Read(b)
+	}
+	if n, ok := tc.readInjected(b); ok {
+		return n, nil
+	}
+	for {
+		n, err = tc.conn.Read(b)
+		if !tc.woken(n, err) {
+			break
+		}
+		if n, ok := tc.readInjected(b); ok {
+			return n, nil
+		}
 	}
 
 	p := b[:n]
@@ -175,6 +204,14 @@ func (tc *TrackedConn) Read(b []byte) (n int, err error) {
 		}
 	}
 	tc.rscan.scan(p, tc.frameRead)
+	if tc.injectAt > 0 {
+		// The GOAWAY goes right after the PING ACK: what follows waits for it.
+		end := n - len(p) + tc.injectAt
+		tc.injectAt = 0
+		tc.injecting = clientGoAway
+		tc.held = append([]byte(nil), b[end:n]...)
+		n = end
+	}
 	return n, err
 }
 
@@ -223,6 +260,9 @@ func (tc *TrackedConn) Close() (err error) {
 		tc.lmu.Lock()
 		close(tc.closed)
 		untrack := tc.untrack
+		if tc.idle.timer != nil {
+			tc.idle.timer.Stop()
+		}
 		tc.lmu.Unlock()
 		if untrack != nil {
 			untrack()
@@ -252,11 +292,31 @@ func (tc *TrackedConn) RemoteAddr() net.Addr {
 
 // SetDeadline implements the [net.Conn] interface for [TrackedConn].
 func (tc *TrackedConn) SetDeadline(t time.Time) error {
+	if tc.idleTimeout <= 0 {
+		return tc.conn.SetDeadline(t)
+	}
+	tc.dmu.Lock()
+	defer tc.dmu.Unlock()
+	tc.readDeadline = t
+	if tc.waking.Load() {
+		// The read deadline is set once the reader woke.
+		return tc.conn.SetWriteDeadline(t)
+	}
 	return tc.conn.SetDeadline(t)
 }
 
 // SetReadDeadline implements the [net.Conn] interface for [TrackedConn].
 func (tc *TrackedConn) SetReadDeadline(t time.Time) error {
+	if tc.idleTimeout <= 0 {
+		return tc.conn.SetReadDeadline(t)
+	}
+	tc.dmu.Lock()
+	defer tc.dmu.Unlock()
+	tc.readDeadline = t
+	if tc.waking.Load() {
+		// Set once the reader woke.
+		return nil
+	}
 	return tc.conn.SetReadDeadline(t)
 }
 

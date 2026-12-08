@@ -26,6 +26,7 @@ import (
 	"context"
 	"net"
 	"sync"
+	"time"
 )
 
 // ShutdownHelper is an interface that provides a shutdown callback intended
@@ -62,9 +63,28 @@ func NewNoopShutdownHelper() ShutdownHelper {
 	return &noopHelper{}
 }
 
+// ShutdownHelperOption customizes the [ShutdownHelper] that NewShutdownHelper
+// creates.
+type ShutdownHelperOption func(*gracefulShutdownHelper)
+
+// IdleTimeout makes the connections that the helper tracks close gracefully
+// once idle for d, if d > 0, with two GOAWAY frames, rather than with the
+// single GOAWAY of the HTTP/2 server: see [TrackedConn.ConnState], which the
+// HTTP/2 server must then call, and closing idle connections it must leave to
+// the helper.
+func IdleTimeout(d time.Duration) ShutdownHelperOption {
+	return func(h *gracefulShutdownHelper) {
+		h.idleTimeout = d
+	}
+}
+
 // NewShutdownHelper creates an HTTP/2 server shutdown helper.
-func NewShutdownHelper() ShutdownHelper {
-	return newGracefulShutdownHelper()
+func NewShutdownHelper(opts ...ShutdownHelperOption) ShutdownHelper {
+	h := newGracefulShutdownHelper()
+	for _, opt := range opts {
+		opt(h)
+	}
+	return h
 }
 
 var (
@@ -110,6 +130,8 @@ var _ listenerTracker = (*gracefulShutdownHelper)(nil)
 // down every tracked HTTP/2 connection gracefully, with two GOAWAY frames,
 // on server shutdown. Each [TrackedConn] runs its own shutdown.
 type gracefulShutdownHelper struct {
+	idleTimeout time.Duration // set on creation, for connections to use: see IdleTimeout
+
 	mu        sync.Mutex
 	conns     map[*TrackedConn]struct{}
 	listeners []*TrackingListener
