@@ -55,7 +55,7 @@ func newBufferedH2CHandler(handler http.Handler, server, noIdleCloseServer *http
 		// already buffers records; this buffer targets cleartext framing.
 		// Ordinary HTTP/1 requests do not need a writer wrapper either.
 		if r.TLS == nil && isH2CPriorKnowledge(r) {
-			serveH2CPriorKnowledge(w, r, server, noIdleCloseServer, fallback)
+			serveH2CPriorKnowledge(w, r, server, noIdleCloseServer, handler)
 			return
 		}
 		if r.TLS == nil && len(r.Header["Upgrade"]) > 0 {
@@ -84,9 +84,6 @@ func serveH2CPriorKnowledge(w http.ResponseWriter, r *http.Request, server, noId
 		return
 	}
 	defer conn.Close()
-	if noIdleCloseServer != nil && closesOnceIdle(conn) {
-		server = noIdleCloseServer
-	}
 
 	// What is left of the client preface, after the HTTP/1 request it starts.
 	const prefaceEnd = "SM\r\n\r\n"
@@ -95,6 +92,11 @@ func serveH2CPriorKnowledge(w http.ResponseWriter, r *http.Request, server, noId
 		return
 	}
 	_ = rw.Flush()
+	// Check after the full client preface was read: TrackedConn only starts
+	// tracking the connection, and sets up idle closing, once it read all of it.
+	if noIdleCloseServer != nil && closesOnceIdle(conn) {
+		server = noIdleCloseServer
+	}
 
 	// Preserve rw: what the HTTP/1 parser read ahead must be read first.
 	// bufio.NewReader uses a 4 KiB buffer per connection.

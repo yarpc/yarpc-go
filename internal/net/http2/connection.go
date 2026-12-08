@@ -259,11 +259,11 @@ func (tc *TrackedConn) Close() (err error) {
 
 		tc.lmu.Lock()
 		close(tc.closed)
-		untrack, idleTimer := tc.untrack, tc.idle.timer
-		tc.lmu.Unlock()
-		if idleTimer != nil {
-			idleTimer.Stop()
+		untrack := tc.untrack
+		if tc.idle.timer != nil {
+			tc.idle.timer.Stop()
 		}
+		tc.lmu.Unlock()
 		if untrack != nil {
 			untrack()
 		}
