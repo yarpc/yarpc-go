@@ -321,6 +321,33 @@ func TestTrackedConnIdleClose(t *testing.T) {
 		assert.False(t, p.tc.idle.timer.Stop(), "must stop the idle timeout")
 	})
 
+	t.Run("Idle after Close", func(t *testing.T) {
+		t.Parallel()
+		p := newIdlePipe(t, noIdleTimeout, headersFrame(1))
+
+		require.NoError(t, p.tc.Close())
+		p.tc.ConnState(http.StateIdle)
+		assert.False(t, p.tc.idle.timer.Stop(), "must not restart the idle timeout once closed")
+	})
+
+	t.Run("PING ACK while waking", func(t *testing.T) {
+		t.Parallel()
+		conn := &stubConn{}
+		tc := newTestConn(conn)
+		tc.idleTimeout = noIdleTimeout
+		tc.setUpIdleClose()
+		t1 := time.Unix(100, 0)
+		require.NoError(t, tc.SetReadDeadline(t1))
+
+		tc.wakeReader()
+		assert.True(t, tc.waking.Load())
+		assert.Equal(t, aLongTimeAgo, conn.deadline)
+
+		tc.markInjected()
+		assert.False(t, tc.waking.Load(), "must clear waking once injected")
+		assert.Equal(t, t1, conn.deadline, "must restore the read deadline once injected")
+	})
+
 	t.Run("shutdown while closing once idle", func(t *testing.T) {
 		t.Parallel()
 		p := newIdlePipe(t, noIdleTimeout, headersFrame(1))

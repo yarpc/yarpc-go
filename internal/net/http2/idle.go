@@ -81,19 +81,24 @@ func (tc *TrackedConn) ClosesOnceIdle() bool {
 // it once idle itself. Only [net/http.StateActive] and [net/http.StateIdle]
 // matter: an HTTP/2 connection is idle while it has no open stream.
 func (tc *TrackedConn) ConnState(state http.ConnState) {
-	t := tc.idle.timer
-	if t == nil {
-		return // untracked, or not closing once idle
+	if tc.idleTimeout <= 0 {
+		return // not closing once idle
 	}
 	switch state {
 	case http.StateActive:
 		tc.idle.active.Store(true)
-		t.Stop()
+		tc.lmu.Lock()
+		if tc.idle.timer != nil {
+			tc.idle.timer.Stop()
+		}
+		tc.lmu.Unlock()
 	case http.StateIdle:
 		tc.idle.active.Store(false)
-		if !tc.idle.closing.Load() {
-			t.Reset(tc.idleTimeout)
+		tc.lmu.Lock()
+		if tc.idle.timer != nil && !tc.isClosed() && !tc.idle.closing.Load() {
+			tc.idle.timer.Reset(tc.idleTimeout)
 		}
+		tc.lmu.Unlock()
 	}
 }
 
@@ -192,6 +197,7 @@ func (tc *TrackedConn) markInjected() {
 	tc.injected = true
 	tc.idle.inject.Store(injectDone)
 	close(tc.idle.injected)
+	tc.unwake()
 }
 
 // wakeReader makes a Read waiting on the connection return, so that the

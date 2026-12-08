@@ -170,6 +170,43 @@ func TestInboundH2CIdleCloseRequestBetweenGoAways(t *testing.T) {
 	}
 }
 
+// TestInboundH2CIdleCloseSplitPreface sends the HTTP/2 client preface in two
+// writes, split right after the HTTP/1 request line ("PRI * HTTP/2.0\r\n\r\n")
+// and before "SM\r\n\r\n": the inbound must still recognise the connection as
+// tracked once the full preface is read, and close it with two GOAWAY frames
+// rather than falling back to x/net/http2's single-phase idle close.
+func TestInboundH2CIdleCloseSplitPreface(t *testing.T) {
+	t.Parallel()
+	const pingAckTimeout = time.Second
+
+	inbound, h := startBlockingInbound(t, IdleTimeout(h2cIdleTimeout))
+	h.releaseAll()
+	c := dialManualPingH2CNoPreface(t, inbound.Addr().String())
+	_, err := io.WriteString(c.conn, "PRI * HTTP/2.0\r\n\r\n")
+	require.NoError(t, err, "failed to write first part of client preface")
+	// Give net/http time to read the HTTP/1 request line and enter
+	// serveH2CPriorKnowledge before the rest of the preface arrives.
+	time.Sleep(50 * time.Millisecond)
+	_, err = io.WriteString(c.conn, "SM\r\n\r\n")
+	require.NoError(t, err, "failed to write rest of client preface")
+	require.NoError(t, c.framer.WriteSettings(), "failed to write client SETTINGS")
+
+	c.ping(t)
+	c.openStream(t, 1, h2cRequestHeaders("block"), []byte("payload-1"))
+	h.awaitEntered(t)
+	require.Equal(t, map[uint32]string{1: "payload-1"}, c.responses(t, 1), "stream 1 must complete")
+
+	assert.Equal(t, uint32(math.MaxInt32), c.nextGoAway(t),
+		"first GOAWAY must reserve the whole stream ID space")
+	c.nextPing(t) // held back: never acknowledged
+	start := time.Now()
+
+	assert.Equal(t, uint32(1), c.nextGoAway(t), "second GOAWAY must carry the last processed stream")
+	assert.GreaterOrEqual(t, time.Since(start), pingAckTimeout*9/10,
+		"second GOAWAY must wait for the PING ACK until it times out")
+	c.readUntilClosed(t)
+}
+
 // TestInboundH2CIdleCloseRequestAfterGoAways lets an h2c connection go idle,
 // with a client that opens a stream after it read the second GOAWAY, which it
 // must not: the stream must not be processed.
