@@ -36,12 +36,12 @@ import (
 	yarpctls "go.uber.org/yarpc/api/transport/tls"
 	"go.uber.org/yarpc/api/x/introspection"
 	intnet "go.uber.org/yarpc/internal/net"
+	intneth2 "go.uber.org/yarpc/internal/net/http2"
 	"go.uber.org/yarpc/pkg/lifecycle"
 	"go.uber.org/yarpc/transport/internal/tls/muxlistener"
 	"go.uber.org/yarpc/yarpcerrors"
 	"go.uber.org/zap"
 	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
 )
 
 const (
@@ -59,6 +59,34 @@ const (
 type InboundOption func(*Inbound)
 
 func (InboundOption) httpOption() {}
+
+// HeaderPreallocationStrategy controls how an HTTP inbound sizes the
+// transport header maps built for each request.
+type HeaderPreallocationStrategy string
+
+const (
+	// HeaderPreallocationUnfiltered uses the unfiltered number of HTTP headers
+	// remaining after YARPC system headers are removed. This is the default.
+	HeaderPreallocationUnfiltered HeaderPreallocationStrategy = "unfiltered"
+
+	// HeaderPreallocationScan scans the remaining HTTP headers and preallocates
+	// for header forms that YARPC will propagate. Duplicate raw and prefixed
+	// forms may cause a small overestimate.
+	HeaderPreallocationScan HeaderPreallocationStrategy = "scan"
+
+	// HeaderPreallocationDisabled disables inbound transport header
+	// preallocation. Header maps are allocated lazily when first populated.
+	HeaderPreallocationDisabled HeaderPreallocationStrategy = "disabled"
+)
+
+func (s HeaderPreallocationStrategy) valid() bool {
+	switch s {
+	case HeaderPreallocationUnfiltered, HeaderPreallocationScan, HeaderPreallocationDisabled:
+		return true
+	default:
+		return false
+	}
+}
 
 // Mux specifies that the HTTP server should make the YARPC endpoint available
 // under the given pattern on the given ServeMux. By default, the YARPC
@@ -137,6 +165,15 @@ func DisableHTTP2(flag bool) InboundOption {
 	}
 }
 
+// DisableHTTP2ShutdownHelper returns an InboundOption that disables the HTTP/2
+// shutdown helper.
+// The helper is only enabled if HTTP/2 is supported.
+func DisableHTTP2ShutdownHelper(flag bool) InboundOption {
+	return func(i *Inbound) {
+		i.disableHTTP2ShutdownHelper = flag
+	}
+}
+
 // EnableOverrideOriginalItemWithCanonicalizedKey returns an InboundOption that enables overrideOriginalItemWithCanonicalizedKey
 func EnableOverrideOriginalItemWithCanonicalizedKey() InboundOption {
 	return func(i *Inbound) {
@@ -156,6 +193,20 @@ func EnableOverrideOriginalItemWithCanonicalizedKey() InboundOption {
 func HeaderCaseMapping(mapping map[string][]string) InboundOption {
 	return func(i *Inbound) {
 		i.headerCaseMapping = mapping
+	}
+}
+
+// InboundHeaderPreallocation returns an InboundOption that controls how the
+// inbound sizes the two transport header maps built for each request.
+//
+// HeaderPreallocationUnfiltered preserves the default behavior and uses the
+// number of HTTP headers remaining after YARPC system headers are removed.
+// HeaderPreallocationScan performs an additional scan to count header forms
+// that YARPC will propagate. Duplicate raw and prefixed forms may cause a small
+// overestimate. HeaderPreallocationDisabled skips preallocation.
+func InboundHeaderPreallocation(strategy HeaderPreallocationStrategy) InboundOption {
+	return func(i *Inbound) {
+		i.headerPreallocationStrategy = strategy
 	}
 }
 
@@ -191,15 +242,17 @@ func IdleTimeout(timeout time.Duration) InboundOption {
 // sharing this transport.
 func (t *Transport) NewInbound(addr string, opts ...InboundOption) *Inbound {
 	i := &Inbound{
-		once:              lifecycle.NewOnce(),
-		addr:              addr,
-		shutdownTimeout:   defaultShutdownTimeout,
-		tracer:            t.tracer,
-		logger:            t.logger,
-		transport:         t,
-		grabHeaders:       make(map[string]struct{}),
-		bothResponseError: true,
-		disableHTTP2:      false,
+		once:                        lifecycle.NewOnce(),
+		addr:                        addr,
+		shutdownTimeout:             defaultShutdownTimeout,
+		tracer:                      t.tracer,
+		logger:                      t.logger,
+		transport:                   t,
+		grabHeaders:                 make(map[string]struct{}),
+		bothResponseError:           true,
+		disableHTTP2:                false,
+		disableHTTP2ShutdownHelper:  false,
+		headerPreallocationStrategy: HeaderPreallocationUnfiltered,
 	}
 	server := &http.Server{
 		Addr: i.addr,
@@ -219,6 +272,7 @@ type Inbound struct {
 	mux             *http.ServeMux
 	muxPattern      string
 	server          *intnet.HTTPServer
+	shutdownHelper  intneth2.ShutdownHelper // nil = no shutdown helper
 	shutdownTimeout time.Duration
 	router          transport.Router
 	tracer          opentracing.Tracer
@@ -236,8 +290,10 @@ type Inbound struct {
 	tlsMode   yarpctls.Mode
 
 	disableHTTP2                             bool
+	disableHTTP2ShutdownHelper               bool
 	overrideOriginalItemWithCanonicalizedKey bool
 	headerCaseMapping                        map[string][]string
+	headerPreallocationStrategy              HeaderPreallocationStrategy
 }
 
 // Tracer configures a tracer on this inbound.
@@ -268,6 +324,13 @@ func (i *Inbound) start() error {
 	if i.router == nil {
 		return yarpcerrors.Newf(yarpcerrors.CodeInternal, "no router configured for transport inbound")
 	}
+	if !i.headerPreallocationStrategy.valid() {
+		return yarpcerrors.Newf(
+			yarpcerrors.CodeInvalidArgument,
+			"unknown header preallocation strategy: %q",
+			i.headerPreallocationStrategy,
+		)
+	}
 	for header := range i.grabHeaders {
 		if !strings.HasPrefix(header, "x-") {
 			return yarpcerrors.Newf(yarpcerrors.CodeInvalidArgument, "header %s does not begin with 'x-'", header)
@@ -291,15 +354,25 @@ func (i *Inbound) start() error {
 		}
 	}
 
+	var skipSpanSetup bool
+	switch i.tracer.(type) {
+	case opentracing.NoopTracer, *opentracing.NoopTracer:
+		// The built-in no-op tracer discards span setup, so the handler skips it.
+		skipSpanSetup = true
+	}
+
 	var httpHandler http.Handler = handler{
 		router:                                   i.router,
 		tracer:                                   i.tracer,
+		skipSpanSetup:                            skipSpanSetup,
 		transport:                                i.transport,
 		grabHeaders:                              i.grabHeaders,
 		bothResponseError:                        i.bothResponseError,
 		logger:                                   i.logger,
 		overrideOriginalItemWithCanonicalizedKey: i.overrideOriginalItemWithCanonicalizedKey,
 		headerCaseMapping:                        i.headerCaseMapping,
+		headerPreallocationStrategy:              i.headerPreallocationStrategy,
+		headerPreallocationGrabHeaders:           newHeaderPreallocationGrabHeaders(i.grabHeaders),
 		duplicateHeaderCounterVec:                duplicateHeaderCounterVec,
 	}
 
@@ -316,9 +389,12 @@ func (i *Inbound) start() error {
 	}
 
 	i.server.Handler = httpHandler
-	if !i.disableHTTP2 {
+	if i.disableHTTP2 {
+		// Cannot enable shutdown helper if HTTP/2 is disabled
+		i.disableHTTP2ShutdownHelper = true
+	} else {
 		h2s := &http2.Server{}
-		i.server.Handler = h2c.NewHandler(i.server.Handler, h2s)
+		i.server.Handler = newBufferedH2CHandler(i.server.Handler, h2s)
 		err := http2.ConfigureServer(i.server.Server, h2s)
 		if err != nil {
 			return fmt.Errorf("failed to configure HTTP/2 server: %w", err)
@@ -333,6 +409,10 @@ func (i *Inbound) start() error {
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
+	}
+	if !i.disableHTTP2ShutdownHelper {
+		i.shutdownHelper = intneth2.NewShutdownHelper()
+		listener = intneth2.WrapListener(listener, i.shutdownHelper)
 	}
 
 	if i.tlsMode != yarpctls.Disabled {
@@ -379,7 +459,21 @@ func (i *Inbound) shutdown(ctx context.Context) error {
 			return nil
 		}
 
-		return i.server.Shutdown(ctx)
+		if i.shutdownHelper == nil {
+			return i.server.Shutdown(ctx)
+		}
+		i.shutdownHelper.BeginShutdown()
+		// The server must only shut down once streams opened before the
+		// first GOAWAY was acknowledged have been read.
+		ready := i.shutdownHelper.IsShutdownReady(ctx)
+		err := i.server.Shutdown(ctx)
+		if !ready && err == nil {
+			err = ctx.Err()
+		}
+		if !i.shutdownHelper.IsShutdownComplete(ctx) && err == nil {
+			err = ctx.Err()
+		}
+		return err
 	})
 }
 

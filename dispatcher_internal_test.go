@@ -21,7 +21,12 @@
 package yarpc
 
 import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
@@ -29,6 +34,7 @@ import (
 	"go.uber.org/net/metrics"
 	"go.uber.org/yarpc/api/transport"
 	"go.uber.org/yarpc/api/transport/transporttest"
+	"go.uber.org/yarpc/internal/observability"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -171,6 +177,87 @@ func TestRegister_thriftNilExceptionsNoWarn(t *testing.T) {
 	assert.Equal(t, 0, logs.Len())
 }
 
+// recordingLifecycle is a transport.Lifecycle that records the order in which
+// its Stop method is invoked, so tests can assert teardown ordering.
+type recordingLifecycle struct {
+	name      string
+	stopErr   error
+	mu        *sync.Mutex
+	stopOrder *[]string
+}
+
+func (l *recordingLifecycle) Start() error { return nil }
+
+func (l *recordingLifecycle) Stop() error {
+	l.mu.Lock()
+	*l.stopOrder = append(*l.stopOrder, l.name)
+	l.mu.Unlock()
+	return l.stopErr
+}
+
+func (l *recordingLifecycle) IsRunning() bool { return false }
+
+// TestPhasedStarterAbortStopsInReverseOrder verifies that a failed startup
+// tears down the already-started lifecycles in the reverse of start order
+// (inbounds, then outbounds, then transports). This guarantees that an
+// outbound is always stopped before the transport it depends on, preventing a
+// data race between an outbound's Stop and its transport's Stop.
+func TestPhasedStarterAbortStopsInReverseOrder(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		stopOrder []string
+	)
+	newLifecycle := func(name string) *recordingLifecycle {
+		return &recordingLifecycle{name: name, mu: &mu, stopOrder: &stopOrder}
+	}
+
+	s := &PhasedStarter{
+		log: zap.NewNop(),
+		// started reflects start order: transports, then outbounds, then
+		// inbounds.
+		started: []transport.Lifecycle{
+			newLifecycle("transport"),
+			newLifecycle("outbound"),
+			newLifecycle("inbound"),
+		},
+	}
+
+	err := s.abort(nil)
+	require.NoError(t, err, "abort should not report an error when all Stops succeed")
+	assert.Equal(t, []string{"inbound", "outbound", "transport"}, stopOrder,
+		"lifecycles must be stopped in reverse of start order")
+}
+
+// TestPhasedStarterAbortAggregatesErrors verifies that abort still tears down
+// every started lifecycle even if some Stops fail, and that it combines the
+// original startup error with any Stop errors.
+func TestPhasedStarterAbortAggregatesErrors(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		stopOrder []string
+	)
+	newLifecycle := func(name string, stopErr error) *recordingLifecycle {
+		return &recordingLifecycle{name: name, stopErr: stopErr, mu: &mu, stopOrder: &stopOrder}
+	}
+
+	s := &PhasedStarter{
+		log: zap.NewNop(),
+		started: []transport.Lifecycle{
+			newLifecycle("transport", errors.New("transport stop failed")),
+			newLifecycle("outbound", nil),
+			newLifecycle("inbound", errors.New("inbound stop failed")),
+		},
+	}
+
+	err := s.abort([]error{errors.New("startup failed")})
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "startup failed", "should retain the original startup error")
+	assert.ErrorContains(t, err, "inbound stop failed", "should include inbound Stop error")
+	assert.ErrorContains(t, err, "transport stop failed", "should include transport Stop error")
+	assert.Equal(t, []string{"inbound", "outbound", "transport"}, stopOrder,
+		"all lifecycles must be stopped even when some Stops fail")
+}
+
 func TestRegister_thriftMultipleUnannotatedExceptionsWarnEach(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	defer mockCtrl.Finish()
@@ -198,4 +285,53 @@ func TestRegister_thriftMultipleUnannotatedExceptionsWarnEach(t *testing.T) {
 	}
 	assert.Contains(t, got, "AErr")
 	assert.Contains(t, got, "BErr")
+}
+
+func TestMetricsConfigReachesObservabilityMiddleware(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+
+	root := metrics.New()
+	cfg := addObservingMiddleware(
+		Config{
+			Name: "mysvc",
+			Metrics: MetricsConfig{
+				TagsBlocklist:   []string{"routing_delegate"},
+				DisabledMetrics: []string{"ttl_ms", "request_payload_size_bytes"},
+			},
+		},
+		root.Scope(), zap.NewNop(), observability.NewNopContextExtractor())
+
+	h := transporttest.NewMockUnaryHandler(mockCtrl)
+	h.EXPECT().Handle(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(2)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	for _, rd := range []string{"rd1", "rd2"} {
+		err := cfg.InboundMiddleware.Unary.Handle(ctx, &transport.Request{
+			Caller:          "caller",
+			Service:         "mysvc",
+			Procedure:       "p",
+			Encoding:        "raw",
+			RoutingDelegate: rd,
+			Body:            strings.NewReader("body"),
+		}, &transporttest.FakeResponseWriter{}, h)
+		require.NoError(t, err)
+	}
+
+	var histograms []string
+	for _, hist := range root.Snapshot().Histograms {
+		histograms = append(histograms, hist.Name)
+	}
+	assert.Contains(t, histograms, "success_latency_ms")
+	assert.Contains(t, histograms, "response_payload_size_bytes")
+	assert.NotContains(t, histograms, "ttl_ms", "disabled in the config")
+	assert.NotContains(t, histograms, "request_payload_size_bytes", "disabled in the config")
+
+	// Both calls share one edge because of the blocklist.
+	counters := map[string]int64{}
+	for _, c := range root.Snapshot().Counters {
+		counters[c.Name] += c.Value
+		assert.Equal(t, "__dropped__", c.Tags["routing_delegate"])
+	}
+	assert.Equal(t, map[string]int64{"calls": 2, "successes": 2, "panics": 0}, counters)
 }

@@ -362,6 +362,28 @@ func TestConfigurator(t *testing.T) {
 			},
 		},
 		{
+			desc: "disabled metrics",
+			test: func(*testing.T, *gomock.Controller) (tt testCase) {
+				tt.serviceName = "foo"
+				tt.give = whitespace.Expand(`
+					metrics:
+						disabled:
+							- "ttl_ms"
+							- "request_payload_size_bytes"
+				`)
+				tt.wantConfig = yarpc.Config{
+					Name: "foo",
+					Metrics: yarpc.MetricsConfig{
+						DisabledMetrics: []string{
+							"ttl_ms",
+							"request_payload_size_bytes",
+						},
+					},
+				}
+				return
+			},
+		},
+		{
 			desc: "application error, invalid type",
 			test: func(*testing.T, *gomock.Controller) (tt testCase) {
 				tt.give = whitespace.Expand(`
@@ -1567,26 +1589,26 @@ func TestConfigurator(t *testing.T) {
 					BuildUnaryOutbound(
 						outboundConfig{URL: "http://localhost:8080/bar"},
 						transport,
-						kitMatcher{ServiceName: "foo", OutboundServiceName: "bar"}).
+						kitMatcher{ServiceName: "foo", OutboundServiceName: "bar", OutboundKey: "bar"}).
 					Return(unary, nil)
 				http.EXPECT().
 					BuildOnewayOutbound(
 						outboundConfig{URL: "http://localhost:8080/bar"},
 						transport,
-						kitMatcher{ServiceName: "foo", OutboundServiceName: "bar"}).
+						kitMatcher{ServiceName: "foo", OutboundServiceName: "bar", OutboundKey: "bar"}).
 					Return(oneway, nil)
 
 				http.EXPECT().
 					BuildUnaryOutbound(
 						outboundConfig{URL: "http://localhost:8081/bar"},
 						transport,
-						kitMatcher{ServiceName: "foo", OutboundServiceName: "bar"}).
+						kitMatcher{ServiceName: "foo", OutboundServiceName: "bar", OutboundKey: "bar-staging"}).
 					Return(unaryStaging, nil)
 				http.EXPECT().
 					BuildOnewayOutbound(
 						outboundConfig{URL: "http://localhost:8081/bar"},
 						transport,
-						kitMatcher{ServiceName: "foo", OutboundServiceName: "bar"}).
+						kitMatcher{ServiceName: "foo", OutboundServiceName: "bar", OutboundKey: "bar-staging"}).
 					Return(onewayStaging, nil)
 
 				tt.specs = []TransportSpec{http.Spec()}

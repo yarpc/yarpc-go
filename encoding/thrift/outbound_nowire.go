@@ -21,9 +21,11 @@
 package thrift
 
 import (
-	"bytes"
+	"bufio"
 	"context"
 	"fmt"
+	"io"
+	"sync"
 
 	"go.uber.org/thriftrw/protocol/binary"
 	"go.uber.org/thriftrw/protocol/stream"
@@ -32,10 +34,41 @@ import (
 	encodingapi "go.uber.org/yarpc/api/encoding"
 	"go.uber.org/yarpc/api/transport"
 	"go.uber.org/yarpc/encoding/thrift/internal"
+	"go.uber.org/yarpc/internal/bufferpool"
 	"go.uber.org/yarpc/pkg/encoding"
 	"go.uber.org/yarpc/pkg/errors"
 	"go.uber.org/yarpc/pkg/procedure"
 )
+
+const _noWireReadBufferSize = 32 << 10
+
+var _noWireReaderPool = sync.Pool{
+	New: func() interface{} {
+		return bufio.NewReaderSize(nil, _noWireReadBufferSize)
+	},
+}
+
+// bufferNoWireReader returns a reader for ThriftRW's streaming decoder, and a
+// release function the caller must call once decoding is done.
+//
+// Stream protocols make many small reads. Batching them before they reach the
+// transport avoids per-field locks and flow-control flushes on HTTP/2 bodies.
+// Seekable readers, such as memory-backed pooled TChannel bodies, are returned
+// as is so the protocol can still skip fields without copying.
+//
+// The returned reader must not be used after release is called: the buffer is
+// owned by this decode, not by the transport.
+func bufferNoWireReader(r io.Reader) (io.Reader, func()) {
+	if _, ok := r.(io.Seeker); ok {
+		return r, func() {}
+	}
+	buffered := _noWireReaderPool.Get().(*bufio.Reader)
+	buffered.Reset(r)
+	return buffered, func() {
+		buffered.Reset(nil)
+		_noWireReaderPool.Put(buffered)
+	}
+}
 
 // NoWireClient is a generic Thrift client for encoding/decoding using
 // ThriftRW's "streaming" mechanisms. The body of the provided request
@@ -159,7 +192,10 @@ func (c noWireThriftClient) Call(ctx context.Context, reqBody stream.Enveloper, 
 		return err
 	}
 
-	sr := proto.Reader(tres.Body)
+	responseReader, release := bufferNoWireReader(tres.Body)
+	defer release()
+
+	sr := proto.Reader(responseReader)
 	defer sr.Close()
 
 	envelope, err := sr.ReadEnvelopeBegin()
@@ -237,8 +273,39 @@ func (c noWireThriftClient) buildTransportRequest(reqBody stream.Enveloper) (*tr
 		)
 	}
 
-	var buffer bytes.Buffer
-	sw := proto.Writer(&buffer)
+	// encode writes the whole request into a buffer from the pool. It runs
+	// once here. It runs again for each retry that pooledBody.GetBody requests.
+	encode := func() (*bufferpool.Buffer, error) {
+		buffer := bufferpool.Get()
+		if err := encodeEnvelopedRequest(proto, buffer, reqBody, envType); err != nil {
+			bufferpool.Put(buffer)
+			return nil, err
+		}
+		return buffer, nil
+	}
+
+	buffer, err := encode()
+	if err != nil {
+		return nil, nil, errors.RequestBodyEncodeError(&treq, err)
+	}
+
+	treq.Body = newPooledBody(buffer, encode)
+	treq.BodySize = buffer.Len()
+	return &treq, proto, nil
+}
+
+// encodeEnvelopedRequest writes one complete Thrift envelope into buffer.
+//
+// pooledBody.GetBody retries a request by running it again. For the same
+// reqBody, each run gives the same length, because an HTTP/2 transport declares
+// that length as the Content-Length.
+func encodeEnvelopedRequest(
+	proto stream.Protocol,
+	buffer *bufferpool.Buffer,
+	reqBody stream.Enveloper,
+	envType wire.EnvelopeType,
+) error {
+	sw := proto.Writer(buffer)
 	defer sw.Close()
 
 	if err := sw.WriteEnvelopeBegin(stream.EnvelopeHeader{
@@ -246,18 +313,12 @@ func (c noWireThriftClient) buildTransportRequest(reqBody stream.Enveloper) (*tr
 		Type:  envType,
 		SeqID: 1, // don't care
 	}); err != nil {
-		return nil, nil, errors.RequestBodyEncodeError(&treq, err)
+		return err
 	}
 
 	if err := reqBody.Encode(sw); err != nil {
-		return nil, nil, errors.RequestBodyEncodeError(&treq, err)
+		return err
 	}
 
-	if err := sw.WriteEnvelopeEnd(); err != nil {
-		return nil, nil, errors.RequestBodyEncodeError(&treq, err)
-	}
-
-	treq.Body = &buffer
-	treq.BodySize = buffer.Len()
-	return &treq, proto, nil
+	return sw.WriteEnvelopeEnd()
 }

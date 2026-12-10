@@ -45,6 +45,126 @@ import (
 	"go.uber.org/yarpc/yarpcerrors"
 )
 
+func TestInboundHeaderCapacity(t *testing.T) {
+	t.Run("unfiltered", func(t *testing.T) {
+		headers := makeInboundPreallocationTestHeaders(2, 3)
+		assert.Equal(t, len(headers), inboundHeaderCapacity(
+			HeaderPreallocationUnfiltered,
+			headers,
+			nil,
+		))
+	})
+
+	t.Run("disabled", func(t *testing.T) {
+		assert.Zero(t, inboundHeaderCapacity(
+			HeaderPreallocationDisabled,
+			makeInboundPreallocationTestHeaders(20, 0),
+			nil,
+		))
+	})
+
+	t.Run("scan uses eligible count for small header sets", func(t *testing.T) {
+		headers := makeInboundPreallocationTestHeaders(8, 20)
+		assert.Equal(t, 8, inboundHeaderCapacity(
+			HeaderPreallocationScan,
+			headers,
+			nil,
+		))
+	})
+
+	t.Run("scan supports lowercase HTTP2 headers", func(t *testing.T) {
+		headers := make(http.Header, 10)
+		for i := 0; i < 7; i++ {
+			headers[fmt.Sprintf("rpc-header-application-%d", i)] = []string{"value"}
+		}
+		headers["rpc-header-x-grabbed"] = []string{"prefixed"}
+		headers["x-grabbed"] = []string{"raw"}
+		headers[XForwardedForHeader] = []string{"203.0.113.42"}
+
+		grabHeaders := map[string]struct{}{
+			"x-grabbed":         {},
+			XForwardedForHeader: {},
+		}
+		// Count both raw and prefixed grabbed forms.
+		assert.Equal(t, 10, inboundHeaderCapacity(
+			HeaderPreallocationScan,
+			headers,
+			newHeaderPreallocationGrabHeaders(grabHeaders),
+		))
+	})
+
+	t.Run("scan checks lowercase value after empty canonical value", func(t *testing.T) {
+		headers := http.Header{
+			"X-Grabbed": {""},
+			"x-grabbed": {"raw"},
+		}
+		grabHeaders := map[string]struct{}{
+			"x-grabbed": {},
+		}
+
+		assert.Equal(t, 1, inboundHeaderCapacity(
+			HeaderPreallocationScan,
+			headers,
+			newHeaderPreallocationGrabHeaders(grabHeaders),
+		))
+	})
+
+	t.Run("scan allows small overestimate for duplicate forms", func(t *testing.T) {
+		headers := makeInboundPreallocationTestHeaders(9, 1)
+		headers.Set(UberTraceContextHeaderKey, "trace")
+		headers.Set(UberBaggageHeaderKeyPrefix+"test", "baggage")
+
+		proxyHeaders := map[string]string{
+			XForwardedForHeader:   "203.0.113.42",
+			XForwardedProtoHeader: "https",
+			XForwardedPortHeader:  "443",
+			XRequestIDHeader:      "request-id",
+			XUberSourceHeader:     "source",
+			ViaHeader:             "1.1 proxy",
+			UserAgentHeader:       "yarpc/1.0",
+		}
+		for key, value := range proxyHeaders {
+			headers.Set(key, value)
+		}
+
+		// Both pairs produce one canonical item; the grabbed pair also preserves
+		// two differently-cased original items.
+		headers.Set(ApplicationHeaderPrefix+XForwardedForHeader, "prefixed-proxy")
+		headers.Set("X-Grabbed", "raw-grabbed")
+		headers.Set(ApplicationHeaderPrefix+"X-Grabbed", "prefixed-grabbed")
+		headers.Set("X-Grabbed-Only", "raw-grabbed")
+		headers.Set("X-Empty", "")
+		headers["Rpc-Header-No-Values"] = nil
+
+		grabHeaders := map[string]struct{}{
+			XForwardedForHeader: {},
+			"x-grabbed":         {},
+			"x-grabbed-only":    {},
+			"x-empty":           {},
+		}
+
+		assert.Equal(t, 22, inboundHeaderCapacity(
+			HeaderPreallocationScan,
+			headers,
+			newHeaderPreallocationGrabHeaders(grabHeaders),
+		))
+	})
+}
+
+func makeInboundPreallocationTestHeaders(application, ignored int) http.Header {
+	headers := make(http.Header, application+ignored)
+	for i := 0; i < application; i++ {
+		headers.Set(
+			fmt.Sprintf("%sApplication-%d", ApplicationHeaderPrefix, i),
+			"application-value",
+		)
+	}
+	for i := 0; i < ignored; i++ {
+		headers.Set(fmt.Sprintf("X-Ignored-%d", i), "ignored-value")
+	}
+	return headers
+}
+
 func TestHandlerSuccess(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	defer mockCtrl.Finish()
@@ -493,6 +613,90 @@ func TestResponseWriter(t *testing.T) {
 	assert.Equal(t, appErrDetails, recorder.Header().Get(_applicationErrorDetailsHeader))
 	assert.Equal(t, appErrName, recorder.Header().Get(_applicationErrorNameHeader))
 	assert.Equal(t, strconv.Itoa(int(appErrCode)), recorder.Header().Get(_applicationErrorCodeHeader))
+}
+
+func TestResponseWriterContentLength(t *testing.T) {
+	tests := []struct {
+		name string
+		body []byte
+		want string
+	}{
+		{name: "no body", want: ""},
+		{name: "empty body", body: []byte{}, want: "0"},
+		{name: "small body", body: []byte("hello"), want: "5"},
+		// Larger than the 4 KiB write buffer of the HTTP/2 server.
+		{name: "large body", body: bytes.Repeat([]byte("a"), 64<<10), want: strconv.Itoa(64 << 10)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			writer := newResponseWriter(recorder)
+			if tt.body != nil {
+				_, err := writer.Write(tt.body)
+				require.NoError(t, err)
+			}
+			writer.Close(http.StatusOK)
+
+			assert.Equal(t, tt.want, recorder.Header().Get("Content-Length"))
+			assert.Equal(t, len(tt.body), recorder.Body.Len())
+		})
+	}
+}
+
+func TestResponseWriterContentLengthAfterReset(t *testing.T) {
+	// Error responses replace the body. The declared length must match the
+	// body that is sent.
+	recorder := httptest.NewRecorder()
+	writer := newResponseWriter(recorder)
+
+	_, err := writer.Write([]byte("partial response"))
+	require.NoError(t, err)
+	writer.ResetBuffer()
+	_, err = writer.Write([]byte("error"))
+	require.NoError(t, err)
+	writer.Close(http.StatusInternalServerError)
+
+	assert.Equal(t, "5", recorder.Header().Get("Content-Length"))
+	assert.Equal(t, "error", recorder.Body.String())
+}
+
+func TestResponseWriterUnannotatedApplicationError(t *testing.T) {
+	// Thrift exceptions without an rpc.code annotation reach the transport as
+	// an application error whose meta has a nil Code. HTTP must still emit the
+	// Rpc-Application-Error-Code header so downstream relays classify the call
+	// as a failure, matching TChannel's frame-bit behavior. Defaults to
+	// CodeUnknown.
+	recorder := httptest.NewRecorder()
+	writer := newResponseWriter(recorder)
+
+	writer.SetApplicationError()
+	writer.SetApplicationErrorMeta(&transport.ApplicationErrorMeta{
+		Name:    "UnannotatedException",
+		Details: "boom",
+		Code:    nil,
+	})
+	writer.Close(http.StatusOK)
+
+	assert.Equal(t, ApplicationErrorStatus, recorder.Header().Get(ApplicationStatusHeader))
+	assert.Equal(t,
+		strconv.Itoa(int(yarpcerrors.CodeUnknown)),
+		recorder.Header().Get(_applicationErrorCodeHeader),
+		"unannotated application errors must default to CodeUnknown")
+	assert.Equal(t, "UnannotatedException", recorder.Header().Get(_applicationErrorNameHeader))
+}
+
+func TestResponseWriterNoApplicationErrorNoCodeHeader(t *testing.T) {
+	// A meta with a nil Code that is not part of an application error must not
+	// spuriously emit an error-code header on an otherwise successful response.
+	recorder := httptest.NewRecorder()
+	writer := newResponseWriter(recorder)
+
+	writer.SetApplicationErrorMeta(&transport.ApplicationErrorMeta{Name: "name"})
+	writer.Close(http.StatusOK)
+
+	assert.Equal(t, ApplicationSuccessStatus, recorder.Header().Get(ApplicationStatusHeader))
+	assert.Empty(t, recorder.Header().Get(_applicationErrorCodeHeader))
 }
 
 func TestTruncatedHeader(t *testing.T) {

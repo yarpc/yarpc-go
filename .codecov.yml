@@ -17,13 +17,21 @@ ignore:
  - /api/transport/tls/
  - /encoding/protobuf/internal/testpb/
  - /encoding/protobuf/internal/testpb/v2/
+ - /encoding/protobuf/protoc-gen-yarpc-go/internal/tests/annotations/
+ - /encoding/protobuf/protoc-gen-yarpc-go/internal/tests/withuuid/
  - /encoding/thrift/internal/
  - /encoding/thrift/internal/observabilitytest/test/
  - /encoding/thrift/internal/observabilitytest/test/testserviceclient/
  - /encoding/thrift/internal/observabilitytest/test/testservicefx/
  - /encoding/thrift/internal/observabilitytest/test/testserviceserver/
  - /encoding/thrift/internal/observabilitytest/test/testservicetest/
+ - /encoding/thrift/thriftrw-plugin-yarpc/internal/random_pkg/shared/
  - /encoding/thrift/thriftrw-plugin-yarpc/internal/tests/NOSERVICES/
+ - /encoding/thrift/thriftrw-plugin-yarpc/internal/tests/WITHSERVICES/
+ - /encoding/thrift/thriftrw-plugin-yarpc/internal/tests/WITHSERVICES/testserviceclient/
+ - /encoding/thrift/thriftrw-plugin-yarpc/internal/tests/WITHSERVICES/testservicefx/
+ - /encoding/thrift/thriftrw-plugin-yarpc/internal/tests/WITHSERVICES/testserviceserver/
+ - /encoding/thrift/thriftrw-plugin-yarpc/internal/tests/WITHSERVICES/testservicetest/
  - /encoding/thrift/thriftrw-plugin-yarpc/internal/tests/atomic/
  - /encoding/thrift/thriftrw-plugin-yarpc/internal/tests/atomic/readonlystoreclient/
  - /encoding/thrift/thriftrw-plugin-yarpc/internal/tests/atomic/readonlystorefx/

@@ -22,6 +22,7 @@ package grpc
 
 import (
 	"context"
+	"errors"
 	"net"
 	"strings"
 	"testing"
@@ -33,6 +34,8 @@ import (
 	"go.uber.org/yarpc/api/peer"
 	"go.uber.org/yarpc/api/peer/peertest"
 	"go.uber.org/yarpc/api/transport"
+	"go.uber.org/yarpc/peer/abstractpeer"
+	"go.uber.org/yarpc/transport/internal/connpool"
 	"go.uber.org/yarpc/yarpcerrors"
 	"google.golang.org/grpc"
 )
@@ -362,4 +365,96 @@ func TestOutboundIntrospection(t *testing.T) {
 
 	require.NoError(t, o.Stop(), "could not stop outbound")
 	assert.Equal(t, "Stopped", o.Introspect().State)
+}
+
+// emptyGRPCPeer returns a grpcPeer with a connection pool that has no
+// connections and never dials any (Start(0), dial always fails), so
+// pickConn always returns nil.
+func emptyGRPCPeer(t *testing.T) *grpcPeer {
+	t.Helper()
+	tr := NewTransport()
+	ctx, cancel := context.WithCancel(context.Background())
+	p := &grpcPeer{
+		Peer:   abstractpeer.NewPeer(abstractpeer.PeerIdentifier("127.0.0.1:1"), tr),
+		t:      tr,
+		ctx:    ctx,
+		cancel: cancel,
+	}
+	dial := func(context.Context) (*grpc.ClientConn, error) {
+		return nil, errors.New("dialing disabled for this test peer")
+	}
+	p.pool = connpool.NewPool(ctx, p.livePoolCfg, dial, tr.options.logger, "127.0.0.1:1", connpool.NewReporter(tr.metrics))
+	p.pool.OnConnAdded = p.monitorConnWrapper
+	require.NoError(t, p.pool.Start(0, false))
+	t.Cleanup(func() {
+		p.cancel()
+		p.pool.Wait()
+	})
+	return p
+}
+
+// TestInvokeWithNoActiveConnections verifies that DirectCall returns an
+// UnavailableError when pickConn finds no active connections.
+func TestInvokeWithNoActiveConnections(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+
+	chooser := peertest.NewMockChooser(mockCtrl)
+	chooser.EXPECT().Start()
+	chooser.EXPECT().Stop()
+	chooser.EXPECT().Choose(gomock.Any(), gomock.Any()).Return(emptyGRPCPeer(t), func(error) {}, nil)
+
+	tran := NewTransport()
+	out := tran.NewOutbound(chooser)
+	require.NoError(t, tran.Start())
+	require.NoError(t, out.Start())
+	defer tran.Stop()
+	defer out.Stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	_, err := out.DirectCall(ctx, &transport.Request{
+		Caller:    "caller",
+		Service:   "service",
+		Encoding:  transport.Encoding("raw"),
+		Procedure: "procedure",
+	})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no available connections")
+}
+
+// TestStreamWithNoActiveConnections verifies that CallStream returns an
+// UnavailableError when pickConn finds no active connections.
+func TestStreamWithNoActiveConnections(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+
+	chooser := peertest.NewMockChooser(mockCtrl)
+	chooser.EXPECT().Start()
+	chooser.EXPECT().Stop()
+	chooser.EXPECT().Choose(gomock.Any(), gomock.Any()).Return(emptyGRPCPeer(t), func(error) {}, nil)
+
+	tran := NewTransport()
+	out := tran.NewOutbound(chooser)
+	require.NoError(t, tran.Start())
+	require.NoError(t, out.Start())
+	defer tran.Stop()
+	defer out.Stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	_, err := out.CallStream(ctx, &transport.StreamRequest{
+		Meta: &transport.RequestMeta{
+			Caller:    "caller",
+			Service:   "service",
+			Encoding:  transport.Encoding("raw"),
+			Procedure: "procedure",
+		},
+	})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no available connections")
 }

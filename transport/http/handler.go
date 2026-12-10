@@ -48,16 +48,99 @@ func popHeader(h http.Header, n string) string {
 	return v
 }
 
+func inboundHeaderCapacity(
+	strategy HeaderPreallocationStrategy,
+	headers http.Header,
+	grabHeaders []headerPreallocationGrabHeader,
+) int {
+	switch strategy {
+	case HeaderPreallocationUnfiltered:
+		return len(headers)
+	case HeaderPreallocationScan:
+		return scannedInboundHeaderCapacity(headers, grabHeaders)
+	case HeaderPreallocationDisabled:
+		return 0
+	default:
+		// Unreachable: inbounds validate the strategy before installing the
+		// handler.
+		return 0
+	}
+}
+
+type headerPreallocationGrabHeader struct {
+	key          string
+	canonicalKey string
+}
+
+func newHeaderPreallocationGrabHeaders(
+	grabHeaders map[string]struct{},
+) []headerPreallocationGrabHeader {
+	headers := make([]headerPreallocationGrabHeader, 0, len(grabHeaders))
+	for key := range grabHeaders {
+		headers = append(headers, headerPreallocationGrabHeader{
+			key:          key,
+			canonicalKey: http.CanonicalHeaderKey(key),
+		})
+	}
+	return headers
+}
+
+func scannedInboundHeaderCapacity(
+	headers http.Header,
+	grabHeaders []headerPreallocationGrabHeader,
+) int {
+	capacity := 0
+	// Count eligible wire forms independently to keep the scan linear.
+	// Raw and prefixed forms may therefore slightly overestimate capacity.
+	for key, values := range headers {
+		if len(values) == 0 {
+			continue
+		}
+
+		if hasPrefixFold(key, ApplicationHeaderPrefix) ||
+			isTracingHeader(key) ||
+			isProxyHeader(key) {
+			capacity++
+		}
+	}
+
+	for _, header := range grabHeaders {
+		if isTracingHeader(header.key) || isProxyHeader(header.key) {
+			continue
+		}
+		if headerValue(headers, header.canonicalKey, header.key) != "" {
+			capacity++
+		}
+	}
+
+	return capacity
+}
+
+func headerValue(headers http.Header, canonicalKey, lowerKey string) string {
+	if values := headers[canonicalKey]; len(values) > 0 && values[0] != "" {
+		return values[0]
+	}
+	if lowerKey != canonicalKey {
+		if values := headers[lowerKey]; len(values) > 0 {
+			return values[0]
+		}
+	}
+	return ""
+}
+
 // handler adapts a transport.Handler into a handler for net/http.
 type handler struct {
 	router                                   transport.Router
 	tracer                                   opentracing.Tracer
+	skipSpanSetup                            bool
 	grabHeaders                              map[string]struct{}
 	bothResponseError                        bool
 	logger                                   *zap.Logger
 	transport                                *Transport
 	overrideOriginalItemWithCanonicalizedKey bool
 	headerCaseMapping                        map[string][]string
+	headerPreallocationStrategy              HeaderPreallocationStrategy
+	headerPreallocationGrabHeaders           []headerPreallocationGrabHeader
 	// duplicate header counter vector
 	duplicateHeaderCounterVec *metrics.CounterVector
 }
@@ -115,7 +198,19 @@ func (h handler) callHandler(responseWriter *responseWriter, req *http.Request, 
 		transportName = TransportHTTP2Name
 	}
 
-	transportHeader := transport.NewHeaders()
+	caller := popHeader(req.Header, CallerHeader)
+	encoding := transport.Encoding(popHeader(req.Header, EncodingHeader))
+	shardKey := popHeader(req.Header, ShardKeyHeader)
+	routingKey := popHeader(req.Header, RoutingKeyHeader)
+	routingDelegate := popHeader(req.Header, RoutingDelegateHeader)
+	callerProcedure := popHeader(req.Header, CallerProcedureHeader)
+	ttl := popHeader(req.Header, TTLMSHeader)
+
+	transportHeader := transport.NewHeadersWithCapacity(inboundHeaderCapacity(
+		h.headerPreallocationStrategy,
+		req.Header,
+		h.headerPreallocationGrabHeaders,
+	))
 	if h.overrideOriginalItemWithCanonicalizedKey {
 		transportHeader = transportHeader.EnableOverrideOriginalItemsWithCanonicalizedKeys()
 	}
@@ -123,18 +218,16 @@ func (h handler) callHandler(responseWriter *responseWriter, req *http.Request, 
 		transportHeader = transportHeader.WithHeaderCaseMapping(h.headerCaseMapping)
 	}
 
-	caller := popHeader(req.Header, CallerHeader)
-
 	treq := &transport.Request{
 		Caller:          caller,
 		Service:         service,
 		Procedure:       procedure,
-		Encoding:        transport.Encoding(popHeader(req.Header, EncodingHeader)),
+		Encoding:        encoding,
 		Transport:       transportName,
-		ShardKey:        popHeader(req.Header, ShardKeyHeader),
-		RoutingKey:      popHeader(req.Header, RoutingKeyHeader),
-		RoutingDelegate: popHeader(req.Header, RoutingDelegateHeader),
-		CallerProcedure: popHeader(req.Header, CallerProcedureHeader),
+		ShardKey:        shardKey,
+		RoutingKey:      routingKey,
+		RoutingDelegate: routingDelegate,
+		CallerProcedure: callerProcedure,
 		Headers:         applicationHeaders.FromHTTPHeaders(req.Header, transportHeader),
 		Body:            req.Body,
 		BodySize:        int(req.ContentLength),
@@ -167,7 +260,7 @@ func (h handler) callHandler(responseWriter *responseWriter, req *http.Request, 
 	}()
 
 	ctx := req.Context()
-	ctx, cancel, parseTTLErr := parseTTL(ctx, treq, popHeader(req.Header, TTLMSHeader))
+	ctx, cancel, parseTTLErr := parseTTL(ctx, treq, ttl)
 	// parseTTLErr != nil is a problem only if the request is unary.
 	defer cancel()
 	ctx, span := h.createSpan(ctx, req, treq, start)
@@ -259,7 +352,15 @@ func updateSpanWithErr(span opentracing.Span, err error) {
 	}
 }
 
+// noopSpan is stateless, so every request can share it.
+var noopSpan = opentracing.NoopTracer{}.StartSpan("")
+
 func (h handler) createSpan(ctx context.Context, req *http.Request, treq *transport.Request, start time.Time) (context.Context, opentracing.Span) {
+	if h.skipSpanSetup {
+		// Keep a span in the context without building tags or span options.
+		return opentracing.ContextWithSpan(ctx, noopSpan), noopSpan
+	}
+
 	// Extract opentracing etc baggage from headers
 	// Annotate the inbound context with a trace span
 	tracer := h.tracer
@@ -333,8 +434,17 @@ func (rw *responseWriter) SetApplicationErrorMeta(meta *transport.ApplicationErr
 		return
 	}
 	rw.appErrorMeta = meta
-	if meta.Code != nil {
+	switch {
+	case meta.Code != nil:
 		rw.w.Header().Set(_applicationErrorCodeHeader, strconv.Itoa(int(*meta.Code)))
+	case rw.isApplicationError:
+		// Application errors without an explicit code (e.g. unannotated Thrift
+		// exceptions) still need an on-the-wire failure signal. TChannel conveys
+		// this via the application-error frame bit; HTTP has no equivalent, so
+		// downstream relays rely on the Rpc-Application-Error-Code header to
+		// classify success vs. failure. Default to CodeUnknown so unannotated
+		// errors are still classified as failures.
+		rw.w.Header().Set(_applicationErrorCodeHeader, strconv.Itoa(int(yarpcerrors.CodeUnknown)))
 	}
 	if meta.Name != "" {
 		rw.w.Header().Set(_applicationErrorNameHeader, meta.Name)
@@ -371,6 +481,12 @@ func (rw *responseWriter) ResetBuffer() {
 }
 
 func (rw *responseWriter) Close(httpStatusCode int) {
+	if rw.buffer != nil {
+		// The whole body is in the buffer, so declare its length. Without it,
+		// the server sets Content-Length only for bodies that fit in its write
+		// buffer, and callers see an unknown size for large responses.
+		rw.w.Header().Set("Content-Length", strconv.Itoa(rw.buffer.Len()))
+	}
 	rw.w.WriteHeader(httpStatusCode)
 	if rw.buffer != nil {
 		// TODO: what to do with error?

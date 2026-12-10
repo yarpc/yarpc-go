@@ -20,7 +20,11 @@
 
 package http
 
-import "time"
+import (
+	"time"
+
+	"go.uber.org/yarpc/transport/internal/connpool"
+)
 
 const (
 	// TransportName is the name of the transport.
@@ -40,6 +44,24 @@ var (
 	defaultDialerTimeout        = 30 * time.Second
 	defaultHTTP2PingTimeout     = 10 * time.Second
 	defaultHTTP2ReadIdleTimeout = 15 * time.Second
+	// defaultH2ConnHealthPollInterval is how often each peer's HTTP/2
+	// connection pool checks whether its connection(s) can still take new
+	// requests. http2.ClientConn has no blocking wait-for-state-change
+	// primitive (unlike grpc.ClientConn), so health is polled instead.
+	defaultH2ConnHealthPollInterval = 5 * time.Second
+	// defaultH2PoolConfig is the connection pool every peer of an HTTP/2
+	// outbound starts from. The values match the gRPC transport's defaults
+	// so both transports scale connections the same way out of the box.
+	defaultH2PoolConfig = connpool.Config{
+		DynamicScalingEnabled:  true,
+		MaxConcurrentStreams:   100,
+		ScaleUpThreshold:       0.7,
+		ScaleDownGap:           0.1,
+		MinConnections:         1,
+		MaxConnections:         50,
+		IdleTimeout:            5 * time.Minute,
+		ScalingMonitorInterval: 30 * time.Second,
+	}
 )
 
 // HTTP headers used in requests and responses to send YARPC metadata.
@@ -168,4 +190,16 @@ var (
 const (
 	UberTraceContextHeaderKey  = "uber-trace-id"
 	UberBaggageHeaderKeyPrefix = "uberctx-"
+)
+
+// Proxy-managed header keys that must travel over the wire unprefixed
+// so that Muttley/Envoy can read and update them correctly.
+const (
+	XForwardedForHeader   = "x-forwarded-for"
+	XForwardedProtoHeader = "x-forwarded-proto"
+	XForwardedPortHeader  = "x-forwarded-port"
+	XRequestIDHeader      = "x-request-id"
+	XUberSourceHeader     = "x-uber-source"
+	ViaHeader             = "via"
+	UserAgentHeader       = "user-agent"
 )

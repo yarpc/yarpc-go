@@ -70,6 +70,15 @@ func TransportSpec(opts ...Option) yarpcconfig.TransportSpec {
 //	        max: 30s
 //	    clientMaxHeaderListSize: 1024
 //	    serverMaxHeaderListSize: 2048
+//	    clientConnectionPool:
+//	      dynamicScalingEnabled: true
+//	      maxConcurrentStreams: 100
+//	      scaleUpThreshold: 0.7
+//	      scaleDownGap: 0.1
+//	      minConnections: 1
+//	      maxConnections: 50
+//	      idleTimeout: 5m
+//	      scalingMonitorInterval: 30s
 //
 // All parameters of TransportConfig are optional. This section
 // may be omitted in the transports section.
@@ -88,6 +97,77 @@ type TransportConfig struct {
 	// incoming streams.
 	// See: https://pkg.go.dev/google.golang.org/grpc#NumStreamWorkers
 	NumStreamWorkers uint32 `config:"numStreamWorkers"`
+	// ClientConnectionPool configures the per-peer gRPC connection pool that
+	// enables dynamic scaling beyond the HTTP/2 250-stream-per-connection limit.
+	ClientConnectionPool ClientConnectionPoolConfig `config:"clientConnectionPool"`
+}
+
+// ClientConnectionPoolConfig configures the dynamic gRPC connection pool.
+// Set it under transports.grpc for every outbound, or under a single
+// outbound's grpc section to override the transport-wide values for that
+// outbound only (see OutboundConfig.ClientConnectionPool).
+//
+//	transports:
+//	  grpc:
+//	    clientConnectionPool:
+//	      dynamicScalingEnabled: true   # default; false stops growth and drains extras to 1
+//	      maxConcurrentStreams: 100     # assumed server HTTP/2 stream limit
+//	      scaleUpThreshold: 0.7         # open a new conn at 70% utilization
+//	      scaleDownGap: 0.1             # hysteresis gap below scaleUpThreshold for drain decisions
+//	      minConnections: 1             # minimum connections per peer
+//	      maxConnections: 50            # maximum connections per peer
+//	      idleTimeout: 5m               # close idle connections after this duration
+//	      scalingMonitorInterval: 30s   # how often to evaluate scale-down and idle cleanup
+type ClientConnectionPoolConfig struct {
+	// DynamicScalingEnabled controls the background connection scaling monitor.
+	// The transport default is enabled. This field is a pointer because a plain
+	// bool left out of YAML decodes as false and would turn scaling off for
+	// every service that omits the field.
+	//
+	//   - nil (field omitted): no opinion. The programmatic option is kept,
+	//     or the default (enabled) when that option was not passed.
+	//   - false: the pool does not grow; extras drain to 1 (drain → idle → close).
+	//   - true: scaling is turned on.
+	//
+	// When the field is set, it overrides WithDynamicConnectionScaling, same
+	// as the other clientConnectionPool fields.
+	DynamicScalingEnabled *bool `config:"dynamicScalingEnabled"`
+
+	// MaxConcurrentStreams is the assumed HTTP/2 SETTINGS_MAX_CONCURRENT_STREAMS
+	// value enforced by the server.  YARPC uses this to decide when to open an
+	// additional connection.  Defaults to 100.
+	MaxConcurrentStreams int32 `config:"maxConcurrentStreams"`
+
+	// ScaleUpThreshold is the fraction of MaxConcurrentStreams at which a
+	// new connection is opened (e.g. 0.7 → scale up at 70 active streams when
+	// MaxConcurrentStreams is 100).
+	// Must be in the range (0, 1].  Defaults to 0.7.
+	ScaleUpThreshold float64 `config:"scaleUpThreshold"`
+
+	// ScaleDownGap is the hysteresis gap subtracted from ScaleUpThreshold to
+	// derive the scale-down threshold.  Prevents oscillation when stream counts
+	// hover near the scale-up boundary.  Defaults to 0.1.
+	ScaleDownGap float64 `config:"scaleDownGap"`
+
+	// MinConnections is the minimum number of connections kept per peer.
+	// Connections are pre-established up to this count at peer creation time.
+	// Defaults to 1.
+	MinConnections int `config:"minConnections"`
+
+	// MaxConnections is the maximum number of connections allowed per peer.
+	// Defaults to 50.
+	MaxConnections int `config:"maxConnections"`
+
+	// IdleTimeout is how long a fully-drained connection stays idle before
+	// YARPC closes it.
+	// Defaults to 5 minutes.
+	IdleTimeout time.Duration `config:"idleTimeout"`
+
+	// ScalingMonitorInterval is how often the background monitor evaluates
+	// the pool for scale-down and idle cleanup.
+	// Defaults to 30 seconds. Values under 30s are clamped to 30s.
+	// The running monitor rereads this after each pass, including live overlays.
+	ScalingMonitorInterval time.Duration `config:"scalingMonitorInterval"`
 }
 
 // InboundConfig configures a gRPC Inbound.
@@ -183,6 +263,18 @@ func (c InboundTLSConfig) newInboundCredentials() (credentials.TransportCredenti
 //	        time:    10s
 //	        timeout: 30s
 //	        permit-without-stream: true
+//
+// A gRPC outbound can override the transport-wide clientConnectionPool.
+// The outbound is isolated so its peers (and therefore connection pools)
+// are not shared with other outbounds. Fields left unset inherit the
+// transport-wide configuration.
+//
+//	outbounds:
+//	  myservice:
+//	    grpc:
+//	      address: ":80"
+//	      clientConnectionPool:
+//	        minConnections: 20
 type OutboundConfig struct {
 	yarpcconfig.PeerChooser
 
@@ -192,6 +284,12 @@ type OutboundConfig struct {
 	// Compressor to use by default if the server side supports it
 	Compressor string                  `config:"compressor"`
 	Keepalive  OutboundKeepaliveConfig `config:"grpc-keepalive"`
+	// ClientConnectionPool optionally overrides the transport-wide
+	// clientConnectionPool for this outbound. Zero-value fields inherit
+	// the transport config. YAML-built outbounds always use an isolated
+	// Dialer, so this override applies even when another outbound dials
+	// the same address.
+	ClientConnectionPool *ClientConnectionPoolConfig `config:"clientConnectionPool"`
 }
 
 func (c OutboundConfig) dialOptions(kit *yarpcconfig.Kit, tlsConfigProvider yarpctls.OutboundTLSConfigProvider) ([]DialOption, error) {
@@ -206,6 +304,12 @@ func (c OutboundConfig) dialOptions(kit *yarpcconfig.Kit, tlsConfigProvider yarp
 	}
 
 	opts = append(opts, keepaliveOpts...)
+	if c.ClientConnectionPool != nil {
+		if err := validateClientConnectionPoolConfig(*c.ClientConnectionPool); err != nil {
+			return nil, err
+		}
+		opts = append(opts, OutboundConnectionPool(*c.ClientConnectionPool))
+	}
 	return opts, nil
 }
 
@@ -342,12 +446,59 @@ func (t *transportSpec) buildTransport(transportConfig *TransportConfig, kit *ya
 	if transportConfig.NumStreamWorkers > 0 {
 		options = append(options, NumStreamWorkers(transportConfig.NumStreamWorkers))
 	}
+	// Connection pool options — only apply non-zero values so that
+	// programmatic TransportOption defaults set by the caller are not
+	// silently overridden by the zero value of an omitted YAML field.
+	cp := transportConfig.ClientConnectionPool
+	if err := validateClientConnectionPoolConfig(cp); err != nil {
+		return nil, err
+	}
+	// A set value overrides WithDynamicConnectionScaling. An omitted field
+	// leaves that option, or the default (enabled), in place.
+	if cp.DynamicScalingEnabled != nil {
+		options = append(options, WithDynamicConnectionScaling(*cp.DynamicScalingEnabled))
+	}
+	if cp.MaxConcurrentStreams > 0 {
+		options = append(options, MaxConcurrentStreams(cp.MaxConcurrentStreams))
+	}
+	if cp.ScaleUpThreshold > 0 {
+		options = append(options, ScaleUpThreshold(cp.ScaleUpThreshold))
+	}
+	if cp.ScaleDownGap > 0 {
+		options = append(options, ScaleDownGap(cp.ScaleDownGap))
+	}
+	if cp.MinConnections > 0 {
+		options = append(options, MinConnections(cp.MinConnections))
+	}
+	if cp.MaxConnections > 0 {
+		options = append(options, MaxConnections(cp.MaxConnections))
+	}
+	if cp.IdleTimeout > 0 {
+		options = append(options, ConnIdleTimeout(cp.IdleTimeout))
+	}
+	if cp.ScalingMonitorInterval > 0 {
+		options = append(options, ScalingMonitorInterval(cp.ScalingMonitorInterval))
+	}
 	backoffStrategy, err := transportConfig.Backoff.Strategy()
 	if err != nil {
 		return nil, err
 	}
 	options = append(options, BackoffStrategy(backoffStrategy), ServiceName(kit.ServiceName()))
-	return newTransport(newTransportOptions(options)), nil
+	opts := newTransportOptions(options)
+	if opts.clientConnPoolMaxConnections < opts.clientConnPoolMinConnections {
+		return nil, fmt.Errorf("clientConnectionPool.maxConnections (%d) must be >= minConnections (%d)", opts.clientConnPoolMaxConnections, opts.clientConnPoolMinConnections)
+	}
+	if opts.clientConnPoolScaleUpThreshold <= 0 || opts.clientConnPoolScaleUpThreshold > 1 {
+		return nil, fmt.Errorf("clientConnectionPool.scaleUpThreshold must be in (0, 1], got %v", opts.clientConnPoolScaleUpThreshold)
+	}
+	if opts.clientConnPoolScaleUpThreshold-opts.clientConnPoolScaleDownGap <= 0 {
+		return nil, fmt.Errorf("clientConnectionPool.scaleUpThreshold (%.2f) minus scaleDownGap (%.2f) must be > 0",
+			opts.clientConnPoolScaleUpThreshold, opts.clientConnPoolScaleDownGap)
+	}
+	if opts.clientConnPoolMaxConcurrentStreams < 1 {
+		return nil, fmt.Errorf("clientConnectionPool.maxConcurrentStreams must be at least 1, got %d", opts.clientConnPoolMaxConcurrentStreams)
+	}
+	return newTransport(opts), nil
 }
 
 func (t *transportSpec) buildInbound(inboundConfig *InboundConfig, tr transport.Transport, _ *yarpcconfig.Kit) (transport.Inbound, error) {
@@ -389,7 +540,26 @@ func (t *transportSpec) buildOutbound(outboundConfig *OutboundConfig, tr transpo
 	}
 
 	opts := append(dialOpts, t.DialOptions...)
-	dialer := trans.NewDialer(append([]DialOption{DialerDestinationServiceName(kit.OutboundServiceName())}, opts...)...)
+	if f := trans.options.outboundPoolFactory; f != nil {
+		if p := f(kit.OutboundKey(), outboundConfig.ClientConnectionPool); p != nil {
+			opts = append(opts, outboundLiveProvider(p))
+		}
+	}
+	dialer := trans.NewDialer(append(
+		[]DialOption{DialerDestinationServiceName(kit.OutboundServiceName())},
+		opts...,
+	)...)
+	// Each outbound gets its own connections and pool. Two outbounds to the
+	// same address do not share a peer.
+	dialer = dialer.WithConnectionIsolation()
+	if outboundConfig.ClientConnectionPool != nil {
+		// Validate the pool the peer will actually use: outbound fields
+		// overlaid on the transport config, including fields the outbound left unset.
+		merged := applyPoolOverride(trans.baseConnPoolConfig(), outboundConfig.ClientConnectionPool)
+		if err := validateResolvedConnPool(merged); err != nil {
+			return nil, err
+		}
+	}
 	var chooser peer.Chooser
 	if outboundConfig.Empty() {
 		if outboundConfig.Address == "" {
@@ -415,4 +585,32 @@ func newTransportCastError(tr transport.Transport) error {
 
 func newRequiredFieldMissingError(field string) error {
 	return fmt.Errorf("required field missing: %v", field)
+}
+
+func validateClientConnectionPoolConfig(cp ClientConnectionPoolConfig) error {
+	if cp.MinConnections < 0 {
+		return fmt.Errorf("clientConnectionPool.minConnections must be non-negative, got %d", cp.MinConnections)
+	}
+	if cp.MaxConnections < 0 {
+		return fmt.Errorf("clientConnectionPool.maxConnections must be non-negative, got %d", cp.MaxConnections)
+	}
+	if cp.MaxConnections > 0 && cp.MinConnections > cp.MaxConnections {
+		return fmt.Errorf("clientConnectionPool.maxConnections (%d) must be >= minConnections (%d)", cp.MaxConnections, cp.MinConnections)
+	}
+	if cp.MaxConcurrentStreams < 0 {
+		return fmt.Errorf("clientConnectionPool.maxConcurrentStreams must be non-negative, got %d", cp.MaxConcurrentStreams)
+	}
+	if cp.ScaleUpThreshold < 0 || cp.ScaleUpThreshold > 1 {
+		return fmt.Errorf("clientConnectionPool.scaleUpThreshold must be in [0, 1], got %v", cp.ScaleUpThreshold)
+	}
+	if cp.ScaleDownGap < 0 || cp.ScaleDownGap >= 1 {
+		return fmt.Errorf("clientConnectionPool.scaleDownGap must be in [0, 1), got %v", cp.ScaleDownGap)
+	}
+	if cp.IdleTimeout < 0 {
+		return fmt.Errorf("clientConnectionPool.idleTimeout must be non-negative, got %v", cp.IdleTimeout)
+	}
+	if cp.ScalingMonitorInterval < 0 {
+		return fmt.Errorf("clientConnectionPool.scalingMonitorInterval must be non-negative, got %v", cp.ScalingMonitorInterval)
+	}
+	return nil
 }

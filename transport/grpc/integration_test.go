@@ -25,10 +25,11 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"io"
-	"math"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -40,7 +41,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 	"go.uber.org/multierr"
+	"go.uber.org/net/metrics"
 	"go.uber.org/yarpc"
+	yarpcpeer "go.uber.org/yarpc/api/peer"
 	"go.uber.org/yarpc/api/transport"
 	yarpctls "go.uber.org/yarpc/api/transport/tls"
 	"go.uber.org/yarpc/encoding/protobuf"
@@ -52,7 +55,9 @@ import (
 	intyarpcerrors "go.uber.org/yarpc/internal/yarpcerrors"
 	"go.uber.org/yarpc/peer"
 	"go.uber.org/yarpc/peer/hostport"
+	"go.uber.org/yarpc/peer/roundrobin"
 	"go.uber.org/yarpc/pkg/procedure"
+	"go.uber.org/yarpc/transport/internal/connpool"
 	"go.uber.org/yarpc/transport/internal/tls/testscenario"
 	"go.uber.org/yarpc/yarpcerrors"
 	"go.uber.org/zap/zaptest"
@@ -207,9 +212,21 @@ func TestGRPCResponseAndError(t *testing.T) {
 
 func TestYARPCMaxMsgSize(t *testing.T) {
 	t.Parallel()
-	value := strings.Repeat("a", defaultServerMaxRecvMsgSize+1)
+	// Small custom limits so this does not transfer 64MiB. The same payload
+	// is rejected at 32KiB and accepted at 64KiB, which is what the
+	// MaxRecv/Send options must control. Avoids a -race timeout in the full
+	// package suite without build-tagged skip files.
+	const limit = 32 * 1024
+	value := strings.Repeat("a", limit+1)
 	t.Run("too big", func(t *testing.T) {
-		te := testEnvOptions{}
+		te := testEnvOptions{
+			TransportOptions: []TransportOption{
+				ClientMaxRecvMsgSize(limit),
+				ClientMaxSendMsgSize(limit),
+				ServerMaxRecvMsgSize(limit),
+				ServerMaxSendMsgSize(limit),
+			},
+		}
 		te.do(t, func(t *testing.T, e *testEnv) {
 			ctx, cancel := context.WithTimeout(context.Background(), testtime.Second*5)
 			defer cancel()
@@ -222,10 +239,10 @@ func TestYARPCMaxMsgSize(t *testing.T) {
 	t.Run("just right", func(t *testing.T) {
 		te := testEnvOptions{
 			TransportOptions: []TransportOption{
-				ClientMaxRecvMsgSize(math.MaxInt32),
-				ClientMaxSendMsgSize(math.MaxInt32),
-				ServerMaxRecvMsgSize(math.MaxInt32),
-				ServerMaxSendMsgSize(math.MaxInt32),
+				ClientMaxRecvMsgSize(limit * 2),
+				ClientMaxSendMsgSize(limit * 2),
+				ServerMaxRecvMsgSize(limit * 2),
+				ServerMaxSendMsgSize(limit * 2),
 			},
 		}
 		te.do(t, func(t *testing.T, e *testEnv) {
@@ -1003,6 +1020,526 @@ func (r *testRouter) Choose(_ context.Context, request *transport.Request) (tran
 	return transport.HandlerSpec{}, yarpcerrors.UnimplementedErrorf("no procedure for name %s", request.Procedure)
 }
 
+// TestPeerChurnCallsSucceedAfterChurn verifies that after a full peer churn
+// cycle (retain → release → re-retain the same address), YARPC calls to the
+// downstream service succeed without errors. This is the integration-level
+// reproduction of the yarpc-go v1.88.6 incident: same-address peer churn must
+// not break the outbound or produce error-level logs.
+//
+// Peer churn is simulated via roundrobin.List.Update(), which mirrors real
+// service discovery: the server is removed from the peer list (transport
+// releases the peer, subscriber count → 0) then re-added (peer re-created
+// for the same address).
+func TestPeerChurnCallsSucceedAfterChurn(t *testing.T) {
+	t.Parallel()
+	root := metrics.New()
+
+	keyValueYARPCServer := example.NewKeyValueYARPCServer()
+	procedures := examplepb.BuildKeyValueYARPCProcedures(keyValueYARPCServer)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	trans := NewTransport(Logger(zaptest.NewLogger(t)), Meter(root.Scope()), WithDynamicConnectionScaling(true))
+	inbound := trans.NewInbound(listener)
+	inbound.SetRouter(newTestRouter(procedures))
+
+	serverID := hostport.Identify(listener.Addr().String())
+	list := roundrobin.New(trans.NewDialer())
+	outbound := trans.NewOutbound(list)
+
+	require.NoError(t, trans.Start())
+	defer func() { assert.NoError(t, trans.Stop()) }()
+	require.NoError(t, inbound.Start())
+	defer func() { assert.NoError(t, inbound.Stop()) }()
+	require.NoError(t, outbound.Start())
+	defer func() { assert.NoError(t, outbound.Stop()) }()
+
+	// Peer is initially present in the peer list.
+	require.NoError(t, list.Update(yarpcpeer.ListUpdates{Additions: []yarpcpeer.Identifier{serverID}}))
+
+	clientConfig := clientconfig.MultiOutbound("example-client", "example",
+		transport.Outbounds{ServiceName: "example-client", Unary: outbound},
+	)
+	client := examplepb.NewKeyValueYARPCClient(clientConfig)
+
+	set := func(key, val string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), testtime.Second)
+		defer cancel()
+		_, err := client.SetValue(ctx, &examplepb.SetValueRequest{Key: key, Value: val})
+		require.NoError(t, err)
+	}
+	get := func(key string) string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), testtime.Second)
+		defer cancel()
+		resp, err := client.GetValue(ctx, &examplepb.GetValueRequest{Key: key})
+		require.NoError(t, err)
+		return resp.Value
+	}
+
+	// Baseline: calls succeed before any churn.
+	set("key1", "value1")
+	assert.Equal(t, "value1", get("key1"))
+
+	// Simulate peer churn: remove the peer (transport releases it, subscriber
+	// count drops to 0) then immediately re-add it (peer re-created for the
+	// same address). With transport-level metric registration, re-creation
+	// cannot produce duplicate registration errors.
+	require.NoError(t, list.Update(yarpcpeer.ListUpdates{Removals: []yarpcpeer.Identifier{serverID}}))
+	require.NoError(t, list.Update(yarpcpeer.ListUpdates{Additions: []yarpcpeer.Identifier{serverID}}))
+
+	// Calls succeed after churn; data written before churn is preserved.
+	set("key2", "value2")
+	assert.Equal(t, "value2", get("key2"))
+	assert.Equal(t, "value1", get("key1"))
+
+	// Second churn cycle confirms idempotence.
+	require.NoError(t, list.Update(yarpcpeer.ListUpdates{Removals: []yarpcpeer.Identifier{serverID}}))
+	require.NoError(t, list.Update(yarpcpeer.ListUpdates{Additions: []yarpcpeer.Identifier{serverID}}))
+	set("key3", "value3")
+	assert.Equal(t, "value3", get("key3"))
+}
+
+// TestMultiOutboundSamePeerCalls verifies a multi-outbound topology where two
+// outbounds route to the same downstream address. Both outbounds must be able
+// to make successful YARPC calls independently, and the underlying transport
+// must share a single grpcPeer for the address (not create two separate peers
+// to the same host).
+func TestMultiOutboundSamePeerCalls(t *testing.T) {
+	t.Parallel()
+	root := metrics.New()
+
+	env, err := newTestEnv(t,
+		[]TransportOption{Meter(root.Scope()), WithDynamicConnectionScaling(true)},
+		nil, nil, nil,
+	)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, env.Close()) }()
+
+	serverAddr := env.Inbound.Addr().String()
+
+	// Second outbound to the same address, sharing env.Transport.
+	chooser2 := peer.NewSingle(hostport.Identify(serverAddr), env.Transport.NewDialer())
+	outbound2 := env.Transport.NewOutbound(chooser2)
+	require.NoError(t, outbound2.Start())
+	defer func() { assert.NoError(t, outbound2.Stop()) }()
+
+	client2 := examplepb.NewKeyValueYARPCClient(
+		clientconfig.MultiOutbound("example-client", "example",
+			transport.Outbounds{ServiceName: "example-client", Unary: outbound2},
+		),
+	)
+
+	ctx := context.Background()
+
+	// Both outbounds write and read successfully.
+	require.NoError(t, env.SetValueYARPC(ctx, "from-outbound1", "value1"))
+
+	ctx2, cancel2 := context.WithTimeout(ctx, testtime.Second)
+	defer cancel2()
+	_, err = client2.SetValue(ctx2, &examplepb.SetValueRequest{Key: "from-outbound2", Value: "value2"})
+	require.NoError(t, err)
+
+	// Cross-read: data written via outbound1 is visible via outbound2 (same server).
+	ctx3, cancel3 := context.WithTimeout(ctx, testtime.Second)
+	defer cancel3()
+	resp, err := client2.GetValue(ctx3, &examplepb.GetValueRequest{Key: "from-outbound1"})
+	require.NoError(t, err)
+	assert.Equal(t, "value1", resp.Value)
+
+	got, err := env.GetValueYARPC(ctx, "from-outbound2")
+	require.NoError(t, err)
+	assert.Equal(t, "value2", got)
+
+	// Both outbounds share a single grpcPeer: only one entry in the peers map.
+	env.Transport.lock.Lock()
+	peerCount := len(env.Transport.peers)
+	env.Transport.lock.Unlock()
+	assert.Equal(t, 1, peerCount,
+		"two outbounds to the same address must share one grpcPeer, got %d peers", peerCount)
+}
+
+// TestMultiOutboundPeerChurnRemainingOutboundStaysHealthy verifies that in a
+// multi-outbound topology, removing the peer from one peer list (releasing one
+// subscriber) leaves the peer alive while the other outbound still holds it —
+// and after all subscribers release the peer and then re-add it (full churn),
+// calls through both outbounds succeed.
+func TestMultiOutboundPeerChurnRemainingOutboundStaysHealthy(t *testing.T) {
+	t.Parallel()
+	root := metrics.New()
+
+	keyValueYARPCServer := example.NewKeyValueYARPCServer()
+	procedures := examplepb.BuildKeyValueYARPCProcedures(keyValueYARPCServer)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	trans := NewTransport(Logger(zaptest.NewLogger(t)), Meter(root.Scope()), WithDynamicConnectionScaling(true))
+	inbound := trans.NewInbound(listener)
+	inbound.SetRouter(newTestRouter(procedures))
+
+	require.NoError(t, trans.Start())
+	defer func() { assert.NoError(t, trans.Stop()) }()
+	require.NoError(t, inbound.Start())
+	defer func() { assert.NoError(t, inbound.Stop()) }()
+
+	serverAddr := listener.Addr().String()
+	serverID := hostport.Identify(serverAddr)
+
+	// Two independent peer lists, each holding the same server address.
+	list1 := roundrobin.New(trans.NewDialer())
+	list2 := roundrobin.New(trans.NewDialer())
+	ob1 := trans.NewOutbound(list1)
+	ob2 := trans.NewOutbound(list2)
+
+	require.NoError(t, ob1.Start())
+	defer func() { assert.NoError(t, ob1.Stop()) }()
+	require.NoError(t, ob2.Start())
+	defer func() { assert.NoError(t, ob2.Stop()) }()
+
+	require.NoError(t, list1.Update(yarpcpeer.ListUpdates{Additions: []yarpcpeer.Identifier{serverID}}))
+	require.NoError(t, list2.Update(yarpcpeer.ListUpdates{Additions: []yarpcpeer.Identifier{serverID}}))
+
+	makeClient := func(ob *Outbound) examplepb.KeyValueYARPCClient {
+		return examplepb.NewKeyValueYARPCClient(
+			clientconfig.MultiOutbound("example-client", "example",
+				transport.Outbounds{ServiceName: "example-client", Unary: ob},
+			),
+		)
+	}
+	client1 := makeClient(ob1)
+	client2 := makeClient(ob2)
+
+	call := func(client examplepb.KeyValueYARPCClient, key, val string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), testtime.Second)
+		defer cancel()
+		_, err := client.SetValue(ctx, &examplepb.SetValueRequest{Key: key, Value: val})
+		require.NoError(t, err)
+	}
+
+	// Baseline: both clients work.
+	call(client1, "k1", "v1")
+	call(client2, "k2", "v2")
+
+	// Remove peer from list2 only (subscriber count drops from 2 → 1).
+	// The peer must survive because list1 still holds a subscriber.
+	require.NoError(t, list2.Update(yarpcpeer.ListUpdates{Removals: []yarpcpeer.Identifier{serverID}}))
+
+	trans.lock.Lock()
+	_, peerAlive := trans.peers[peerKey{address: serverAddr}]
+	trans.lock.Unlock()
+	assert.True(t, peerAlive, "peer must remain when one of two subscribers releases it")
+
+	// Client1 (list1) still works while client2 (list2) has no peer.
+	call(client1, "k3", "v3")
+
+	// Remove from list1 too — peer fully released, deleted from transport map.
+	require.NoError(t, list1.Update(yarpcpeer.ListUpdates{Removals: []yarpcpeer.Identifier{serverID}}))
+
+	trans.lock.Lock()
+	_, peerGone := trans.peers[peerKey{address: serverAddr}]
+	trans.lock.Unlock()
+	assert.False(t, peerGone, "peer must be removed when all subscribers release it")
+
+	// Re-add to both lists — peer is re-created for same address (full churn).
+	// With transport-level metrics, no duplicate registration errors occur.
+	require.NoError(t, list1.Update(yarpcpeer.ListUpdates{Additions: []yarpcpeer.Identifier{serverID}}))
+	require.NoError(t, list2.Update(yarpcpeer.ListUpdates{Additions: []yarpcpeer.Identifier{serverID}}))
+
+	// Both clients work again after churn.
+	call(client1, "k4", "v4")
+	call(client2, "k5", "v5")
+}
+
+// TestPeerChurnInFlightRequests verifies that requests already in flight when
+// peer churn fires are not silently dropped or hung. In-flight requests on the
+// connection that is being torn down will receive an error; the test asserts no
+// deadlocks or panics, and that new requests succeed once the peer is re-added.
+func TestPeerChurnInFlightRequests(t *testing.T) {
+	t.Parallel()
+
+	keyValueYARPCServer := example.NewKeyValueYARPCServer()
+	procedures := examplepb.BuildKeyValueYARPCProcedures(keyValueYARPCServer)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	trans := NewTransport(Logger(zaptest.NewLogger(t)), WithDynamicConnectionScaling(true))
+	inbound := trans.NewInbound(listener)
+	inbound.SetRouter(newTestRouter(procedures))
+
+	serverID := hostport.Identify(listener.Addr().String())
+	list := roundrobin.New(trans.NewDialer())
+	outbound := trans.NewOutbound(list)
+
+	require.NoError(t, trans.Start())
+	defer func() { assert.NoError(t, trans.Stop()) }()
+	require.NoError(t, inbound.Start())
+	defer func() { assert.NoError(t, inbound.Stop()) }()
+	require.NoError(t, outbound.Start())
+	defer func() { assert.NoError(t, outbound.Stop()) }()
+	require.NoError(t, list.Update(yarpcpeer.ListUpdates{Additions: []yarpcpeer.Identifier{serverID}}))
+
+	client := examplepb.NewKeyValueYARPCClient(
+		clientconfig.MultiOutbound("example-client", "example",
+			transport.Outbounds{ServiceName: "example-client", Unary: outbound},
+		),
+	)
+
+	// Seed a value so gets have something to return.
+	ctx, cancel := context.WithTimeout(context.Background(), testtime.Second)
+	defer cancel()
+	_, err = client.SetValue(ctx, &examplepb.SetValueRequest{Key: "k", Value: "v"})
+	require.NoError(t, err)
+
+	// Launch concurrent requests and churn the peer simultaneously.
+	const workers = 10
+	errCh := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), testtime.Second)
+			defer cancel()
+			_, err := client.GetValue(ctx, &examplepb.GetValueRequest{Key: "k"})
+			errCh <- err
+		}()
+	}
+
+	// Churn while workers are in flight.
+	require.NoError(t, list.Update(yarpcpeer.ListUpdates{Removals: []yarpcpeer.Identifier{serverID}}))
+	require.NoError(t, list.Update(yarpcpeer.ListUpdates{Additions: []yarpcpeer.Identifier{serverID}}))
+
+	// Drain all worker results. Each either succeeded or got a transport/context
+	// error — neither outcome is a panic or deadlock.
+	for i := 0; i < workers; i++ {
+		<-errCh // just drain; some may error during churn, that is acceptable
+	}
+
+	// After churn settles, new requests must succeed.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), testtime.Second)
+	defer cancel2()
+	resp, err := client.GetValue(ctx2, &examplepb.GetValueRequest{Key: "k"})
+	require.NoError(t, err)
+	assert.Equal(t, "v", resp.Value)
+}
+
+// TestPeerChurnConcurrentCallsNoRace verifies there are no data races when
+// multiple goroutines make YARPC calls concurrently while another goroutine
+// continuously churns the peer list. Run with -race.
+func TestPeerChurnConcurrentCallsNoRace(t *testing.T) {
+	t.Parallel()
+
+	keyValueYARPCServer := example.NewKeyValueYARPCServer()
+	procedures := examplepb.BuildKeyValueYARPCProcedures(keyValueYARPCServer)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	trans := NewTransport(Logger(zaptest.NewLogger(t)), WithDynamicConnectionScaling(true))
+	inbound := trans.NewInbound(listener)
+	inbound.SetRouter(newTestRouter(procedures))
+
+	serverID := hostport.Identify(listener.Addr().String())
+	list := roundrobin.New(trans.NewDialer())
+	outbound := trans.NewOutbound(list)
+
+	require.NoError(t, trans.Start())
+	defer func() { assert.NoError(t, trans.Stop()) }()
+	require.NoError(t, inbound.Start())
+	defer func() { assert.NoError(t, inbound.Stop()) }()
+	require.NoError(t, outbound.Start())
+	defer func() { assert.NoError(t, outbound.Stop()) }()
+	require.NoError(t, list.Update(yarpcpeer.ListUpdates{Additions: []yarpcpeer.Identifier{serverID}}))
+
+	client := examplepb.NewKeyValueYARPCClient(
+		clientconfig.MultiOutbound("example-client", "example",
+			transport.Outbounds{ServiceName: "example-client", Unary: outbound},
+		),
+	)
+
+	const (
+		callers     = 5
+		churnCycles = 3
+	)
+
+	done := make(chan struct{})
+
+	// Churn goroutine: remove and re-add the peer repeatedly.
+	go func() {
+		defer close(done)
+		for i := 0; i < churnCycles; i++ {
+			_ = list.Update(yarpcpeer.ListUpdates{Removals: []yarpcpeer.Identifier{serverID}})
+			_ = list.Update(yarpcpeer.ListUpdates{Additions: []yarpcpeer.Identifier{serverID}})
+		}
+	}()
+
+	// Caller goroutines: make calls concurrently with churn.
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	for i := 0; i < callers; i++ {
+		go func(i int) {
+			defer wg.Done()
+			for j := 0; j < 5; j++ {
+				ctx, cancel := context.WithTimeout(context.Background(), testtime.Second)
+				key := fmt.Sprintf("k%d-%d", i, j)
+				_, _ = client.SetValue(ctx, &examplepb.SetValueRequest{Key: key, Value: "v"})
+				cancel()
+			}
+		}(i)
+	}
+
+	<-done
+	wg.Wait()
+}
+
+// TestPeerChurnGaugesZeroAfterPeerRemoval verifies that transport-level
+// connection pool gauges (active, draining, idle connections) return to zero
+// after a peer is removed via churn. This ensures PR #2511's aggregate gauge
+// approach leaves no stale residue when a peer is torn down in production.
+func TestPeerChurnGaugesZeroAfterPeerRemoval(t *testing.T) {
+	t.Parallel()
+	root := metrics.New()
+
+	keyValueYARPCServer := example.NewKeyValueYARPCServer()
+	procedures := examplepb.BuildKeyValueYARPCProcedures(keyValueYARPCServer)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	trans := NewTransport(
+		Logger(zaptest.NewLogger(t)),
+		Meter(root.Scope()),
+		WithDynamicConnectionScaling(true),
+		MinConnections(1),
+	)
+	inbound := trans.NewInbound(listener)
+	inbound.SetRouter(newTestRouter(procedures))
+
+	serverID := hostport.Identify(listener.Addr().String())
+	list := roundrobin.New(trans.NewDialer())
+	outbound := trans.NewOutbound(list)
+
+	require.NoError(t, trans.Start())
+	defer func() { assert.NoError(t, trans.Stop()) }()
+	require.NoError(t, inbound.Start())
+	defer func() { assert.NoError(t, inbound.Stop()) }()
+	require.NoError(t, outbound.Start())
+	defer func() { assert.NoError(t, outbound.Stop()) }()
+	require.NoError(t, list.Update(yarpcpeer.ListUpdates{Additions: []yarpcpeer.Identifier{serverID}}))
+
+	client := examplepb.NewKeyValueYARPCClient(
+		clientconfig.MultiOutbound("example-client", "example",
+			transport.Outbounds{ServiceName: "example-client", Unary: outbound},
+		),
+	)
+
+	// Make a call to ensure the peer is connected and gauges are populated.
+	ctx, cancel := context.WithTimeout(context.Background(), testtime.Second)
+	defer cancel()
+	_, err = client.SetValue(ctx, &examplepb.SetValueRequest{Key: "k", Value: "v"})
+	require.NoError(t, err)
+
+	// Active connections gauge must be non-zero (at least 1 connection up).
+	gauges, _ := poolMetricSnapshot(t, root)
+	assert.Greater(t, gauges["conn_pool_active_connections"], int64(0),
+		"active connections must be non-zero while peer is retained")
+
+	// Remove peer (subscriber count → 0, peer stopped). The peer's contribution
+	// to the aggregate gauges must drain to zero.
+	require.NoError(t, list.Update(yarpcpeer.ListUpdates{Removals: []yarpcpeer.Identifier{serverID}}))
+
+	// Wait for the async cleanup goroutine and peer stop to complete.
+	require.Eventually(t, func() bool {
+		gauges, _ := poolMetricSnapshot(t, root)
+		return gauges["conn_pool_active_connections"] == 0 &&
+			gauges["conn_pool_draining_connections"] == 0 &&
+			gauges["conn_pool_idle_connections"] == 0
+	}, 5*time.Second, 10*time.Millisecond,
+		"all connection pool gauges must return to zero after peer removal")
+
+	// Re-add peer — gauges must recover.
+	require.NoError(t, list.Update(yarpcpeer.ListUpdates{Additions: []yarpcpeer.Identifier{serverID}}))
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), testtime.Second)
+	defer cancel2()
+	_, err = client.GetValue(ctx2, &examplepb.GetValueRequest{Key: "k"})
+	require.NoError(t, err)
+
+	gauges, _ = poolMetricSnapshot(t, root)
+	assert.Greater(t, gauges["conn_pool_active_connections"], int64(0),
+		"active connections must recover after peer is re-added")
+}
+
+// TestDispatcherRestartSameTransport simulates the production scenario where a
+// service's YARPC dispatcher is torn down and a new one is brought up using the
+// same underlying transport (same process, same metric registry). The new
+// outbound re-retains the same peer addresses that the old one held. With
+// transport-level metric registration this must produce no errors.
+//
+// This covers the uf-load / adaptive-authn-gateway staging failure mode: the
+// service's fx app was rebuilt (e.g. during a BITS deploy) with the same metric
+// scope, causing the old per-peer metric registration (pre-PR #2511) to fail on
+// the second RetainPeer for each address.
+func TestDispatcherRestartSameTransport(t *testing.T) {
+	t.Parallel()
+	root := metrics.New()
+
+	keyValueYARPCServer := example.NewKeyValueYARPCServer()
+	procedures := examplepb.BuildKeyValueYARPCProcedures(keyValueYARPCServer)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	// Transport lives for the entire test — same object, same metric registry.
+	trans := NewTransport(Logger(zaptest.NewLogger(t)), Meter(root.Scope()), WithDynamicConnectionScaling(true))
+	inbound := trans.NewInbound(listener)
+	inbound.SetRouter(newTestRouter(procedures))
+
+	require.NoError(t, trans.Start())
+	defer func() { assert.NoError(t, trans.Stop()) }()
+	require.NoError(t, inbound.Start())
+	defer func() { assert.NoError(t, inbound.Stop()) }()
+
+	serverID := hostport.Identify(listener.Addr().String())
+
+	makeClientViaOutbound := func() (examplepb.KeyValueYARPCClient, *roundrobin.List, *Outbound) {
+		l := roundrobin.New(trans.NewDialer())
+		ob := trans.NewOutbound(l)
+		require.NoError(t, ob.Start())
+		require.NoError(t, l.Update(yarpcpeer.ListUpdates{Additions: []yarpcpeer.Identifier{serverID}}))
+		cc := clientconfig.MultiOutbound("example-client", "example",
+			transport.Outbounds{ServiceName: "example-client", Unary: ob},
+		)
+		return examplepb.NewKeyValueYARPCClient(cc), l, ob
+	}
+
+	// First "dispatcher" instance: start, make calls, stop.
+	client1, list1, ob1 := makeClientViaOutbound()
+
+	ctx, cancel := context.WithTimeout(context.Background(), testtime.Second)
+	defer cancel()
+	_, err = client1.SetValue(ctx, &examplepb.SetValueRequest{Key: "k", Value: "v"})
+	require.NoError(t, err)
+
+	// Tear down the first dispatcher: release all peers from the transport.
+	require.NoError(t, list1.Update(yarpcpeer.ListUpdates{Removals: []yarpcpeer.Identifier{serverID}}))
+	require.NoError(t, ob1.Stop())
+
+	// Second "dispatcher" instance: same transport re-retains the same addresses.
+	// With old per-peer metric registration this would fail (duplicate registration).
+	// With transport-level registration this must succeed without any errors.
+	client2, _, ob2 := makeClientViaOutbound()
+	defer func() { assert.NoError(t, ob2.Stop()) }()
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), testtime.Second)
+	defer cancel2()
+	resp, err := client2.GetValue(ctx2, &examplepb.GetValueRequest{Key: "k"})
+	require.NoError(t, err)
+	assert.Equal(t, "v", resp.Value)
+}
+
 func TestYARPCErrorsConverted(t *testing.T) {
 	// Ensures that all returned errors are gRPC errors and not YARPC errors
 
@@ -1040,5 +1577,252 @@ func TestYARPCErrorsConverted(t *testing.T) {
 
 		require.Error(t, err)
 		assert.True(t, yarpcerrors.IsUnimplemented(err))
+	})
+}
+
+// --- connection pool integration tests ---
+
+// poolMetricSnapshot reads connection-pool gauges and counters with atomic
+// loads (via the Prometheus handler) so tests can sample them while pool
+// goroutines are still running; root.Snapshot() would race.
+func poolMetricSnapshot(t testing.TB, root *metrics.Root) (gauges, counters map[string]int64) {
+	return poolMetricValues(t, root)
+}
+
+// TestConnectionPoolMinConnectionsAtStartup verifies the pool is pre-warmed
+// to minConnections when the peer is created.
+func TestConnectionPoolMinConnectionsAtStartup(t *testing.T) {
+	t.Parallel()
+	root := metrics.New()
+	te := testEnvOptions{
+		TransportOptions: []TransportOption{
+			WithDynamicConnectionScaling(true),
+			MinConnections(2),
+			MaxConnections(5),
+			Meter(root.Scope()),
+		},
+	}
+	te.do(t, func(t *testing.T, e *testEnv) {
+		gauges, _ := poolMetricSnapshot(t, root)
+		assert.Equal(t, int64(2), gauges["conn_pool_active_connections"],
+			"pool should be pre-warmed to minConnections")
+	})
+}
+
+// TestConnectionPoolScaleUpOnLoad verifies that a request which puts the
+// least-loaded connection at the scale-up threshold dials another connection.
+func TestConnectionPoolScaleUpOnLoad(t *testing.T) {
+	t.Parallel()
+	root := metrics.New()
+	te := testEnvOptions{
+		TransportOptions: []TransportOption{
+			WithDynamicConnectionScaling(true),
+			MinConnections(1),
+			MaxConnections(5),
+			MaxConcurrentStreams(2),
+			ScaleUpThreshold(0.5), // threshold = 1
+			Meter(root.Scope()),
+		},
+	}
+	te.do(t, func(t *testing.T, e *testEnv) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		// tryScaleUp decides on the request path but dials from a background
+		// goroutine that re-reads the least-loaded connection's stream count.
+		// A lone unary request can finish before that goroutine runs (for
+		// example when the host is CPU starved), dropping the count back below
+		// the threshold and legitimately skipping the dial. Keep one stream
+		// held on the connection so the load is still there when it re-checks.
+		apiPeer, onFinish, err := e.Outbound.peerChooser.Choose(ctx, &transport.Request{})
+		require.NoError(t, err)
+		defer onFinish(nil)
+		held := apiPeer.(*grpcPeer).pickConn()
+		require.NotNil(t, held)
+		held.IncStreamCount()
+		defer held.DecStreamCount()
+
+		require.NoError(t, e.SetValueYARPC(ctx, "foo", "bar"))
+
+		assert.Eventually(t, func() bool {
+			_, counters := poolMetricSnapshot(t, root)
+			return counters["conn_pool_scale_up_total"] >= 1
+		}, 3*time.Second, 10*time.Millisecond,
+			"conn_pool_scale_up_total should increment after load exceeds threshold")
+	})
+}
+
+// TestConnectionPoolMaxConnectionsCapRespected verifies that scale-up does
+// not dial past MaxConnections.
+func TestConnectionPoolMaxConnectionsCapRespected(t *testing.T) {
+	t.Parallel()
+	root := metrics.New()
+	te := testEnvOptions{
+		TransportOptions: []TransportOption{
+			WithDynamicConnectionScaling(true),
+			MinConnections(1),
+			MaxConnections(1),
+			MaxConcurrentStreams(2),
+			ScaleUpThreshold(0.5),
+			Meter(root.Scope()),
+		},
+	}
+	te.do(t, func(t *testing.T, e *testEnv) {
+		ctx := context.Background()
+		require.NoError(t, e.SetValueYARPC(ctx, "foo", "bar"))
+		_, err := e.GetValueYARPC(ctx, "foo")
+		require.NoError(t, err)
+
+		assert.Eventually(t, func() bool {
+			_, counters := poolMetricSnapshot(t, root)
+			return counters["conn_pool_scale_up_total"] == 0
+		}, 2*time.Second, 10*time.Millisecond,
+			"scale-up must not dial when MaxConnections is already reached")
+
+		gauges, _ := poolMetricSnapshot(t, root)
+		assert.Equal(t, int64(1), gauges["conn_pool_active_connections"])
+	})
+}
+
+// TestConnectionPoolScaleDown verifies that evaluateScaling drains a
+// connection when the aggregate stream load is low enough that the pool can
+// be reduced.  We call evaluateScaling() directly to bypass the 30-second
+// monitor interval.
+func TestConnectionPoolScaleDown(t *testing.T) {
+	t.Parallel()
+	root := metrics.New()
+	te := testEnvOptions{
+		TransportOptions: []TransportOption{
+			WithDynamicConnectionScaling(true),
+			MinConnections(1),
+			MaxConnections(5),
+			MaxConcurrentStreams(100),
+			ScaleUpThreshold(0.8), // threshold = 80
+			Meter(root.Scope()),
+		},
+	}
+	te.do(t, func(t *testing.T, e *testEnv) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		apiPeer, onFinish, err := e.Outbound.peerChooser.Choose(ctx, &transport.Request{})
+		require.NoError(t, err)
+		defer onFinish(nil)
+		p := apiPeer.(*grpcPeer)
+
+		// Grow the pool to 3 connections (minConnections=1 so scale-down is allowed).
+		_, err = p.pool.AddConn()
+		require.NoError(t, err)
+		_, err = p.pool.AddConn()
+		require.NoError(t, err)
+
+		// With 3 active connections, 0 total streams, and
+		// capacityAfterDrain = threshold*(3-1) = 80*2 = 160 > 0,
+		// maybeScaleDown must drain the most-loaded connection.
+		p.pool.EvaluateScaling()
+
+		gauges, counters := poolMetricSnapshot(t, root)
+		assert.Equal(t, int64(1), counters["conn_pool_scale_down_total"],
+			"scale-down counter should increment")
+		assert.Equal(t, int64(2), gauges["conn_pool_active_connections"])
+		assert.Equal(t, int64(1), gauges["conn_pool_draining_connections"])
+	})
+}
+
+// TestConnectionPoolIdleReactivation verifies that tryScaleUp reactivates an
+// idle connection instead of dialling a new one when capacity is needed.
+func TestConnectionPoolIdleReactivation(t *testing.T) {
+	t.Parallel()
+	root := metrics.New()
+	te := testEnvOptions{
+		TransportOptions: []TransportOption{
+			WithDynamicConnectionScaling(true),
+			MinConnections(1),
+			MaxConnections(3),
+			MaxConcurrentStreams(2),
+			ScaleUpThreshold(0.5), // threshold = 1
+			Meter(root.Scope()),
+		},
+	}
+	te.do(t, func(t *testing.T, e *testEnv) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		apiPeer, onFinish, err := e.Outbound.peerChooser.Choose(ctx, &transport.Request{})
+		require.NoError(t, err)
+		defer onFinish(nil)
+		p := apiPeer.(*grpcPeer)
+
+		// Mark the initial connection as idle (live context, so reactivation is allowed).
+		idleConn := p.pool.LoadConns()[0]
+		require.True(t, idleConn.TransitionState(connpool.StateActive, connpool.StateIdle))
+
+		// tryScaleUp should reactivate the idle conn instead of dialling.
+		// overBudget is a second, real pool connection whose stream count we
+		// pump up synthetically purely to trigger tryScaleUp's threshold
+		// check -- tryScaleUp only reads its stream count.
+		overBudget, err := p.pool.AddConn()
+		require.NoError(t, err)
+		for i := 0; i < 85; i++ {
+			overBudget.IncStreamCount()
+		}
+		p.tryScaleUp(overBudget)
+
+		require.Eventually(t, func() bool {
+			return idleConn.GetState() == connpool.StateActive
+		}, 2*time.Second, 10*time.Millisecond)
+
+		_, counters := poolMetricSnapshot(t, root)
+		assert.Equal(t, int64(1), counters["conn_pool_idle_reactivation_total"],
+			"idle reactivation counter should increment")
+		assert.Equal(t, int64(0), counters["conn_pool_scale_up_total"],
+			"no new dial should happen when an idle conn is available")
+
+		assert.Equal(t, connpool.StateActive, idleConn.GetState(),
+			"formerly idle conn should be active after reactivation")
+	})
+}
+
+// TestConnectionPoolNoActiveConnectionsReturnsUnavailable verifies that when
+// all pool connections are draining (non-active) and the YARPC peer is still
+// considered Available by the chooser, invoke() returns UnavailableErrorf
+// rather than hanging or panicking.
+//
+// Marking connections as connStateDraining (our internal state) does not
+// cancel their contexts, so monitorConnWrapper stays blocked in
+// WaitForStateChange and does not update the peer's YARPC status.  The
+// chooser therefore still returns the peer, but pickConn() finds no active
+// connections and the outbound returns UnavailableErrorf immediately.
+func TestConnectionPoolNoActiveConnectionsReturnsUnavailable(t *testing.T) {
+	t.Parallel()
+	te := testEnvOptions{
+		TransportOptions: []TransportOption{
+			WithDynamicConnectionScaling(true),
+			MinConnections(1),
+			MaxConnections(3),
+		},
+	}
+	te.do(t, func(t *testing.T, e *testEnv) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		// Obtain the peer reference then immediately release the chooser hold.
+		apiPeer, onFinish, err := e.Outbound.peerChooser.Choose(ctx, &transport.Request{})
+		require.NoError(t, err)
+		onFinish(nil)
+		p := apiPeer.(*grpcPeer)
+
+		// Mark every connection as draining without cancelling contexts.
+		// monitorConnWrapper goroutines remain blocked in WaitForStateChange,
+		// so the YARPC peer status stays Available — Choose will still return
+		// this peer, but pickConn() will find no active connections.
+		for _, c := range p.pool.LoadConns() {
+			c.TransitionState(connpool.StateActive, connpool.StateDraining)
+		}
+
+		err = e.SetValueYARPC(ctx, "foo", "bar")
+		require.Error(t, err)
+		assert.True(t, yarpcerrors.IsUnavailable(err),
+			"expected UnavailableErrorf when all connections are draining, got: %v", err)
 	})
 }

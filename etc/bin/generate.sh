@@ -26,13 +26,19 @@ GOGO_PROTO_DIR=$(go mod download -json github.com/gogo/protobuf | jq -r .Dir)
 # Run protoc
 #
 # $1: plugin
-# $2: file
-# $3: other options
+# $2: other options
+#
+# Set EXTRA_PROTOC_M in the environment to append additional M-mappings
+# (proto import path => Go import path) for protos that are imported by
+# the file being generated but whose go_package is a bare name. Without
+# this, gogo derives the importer's reference from the proto path and
+# emits an unqualified Go import that does not resolve under the module.
+# $3+: file
 protoc_with_imports() {
   protoc \
     -I "$GOGO_PROTO_DIR/protobuf" \
     -I . \
-    "--${1}_out=${2}Mgoogle/protobuf/descriptor.proto=github.com/gogo/protobuf/protoc-gen-gogo/descriptor,Mgoogle/protobuf/duration.proto=github.com/gogo/protobuf/types,Mgogoproto/gogo.proto=github.com/gogo/protobuf/gogoproto,Mgoogle/protobuf/any.proto=github.com/gogo/protobuf/types:." \
+    "--${1}_out=${2}Mgoogle/protobuf/descriptor.proto=github.com/gogo/protobuf/protoc-gen-gogo/descriptor,Mgoogle/protobuf/duration.proto=github.com/gogo/protobuf/types,Mgogoproto/gogo.proto=github.com/gogo/protobuf/gogoproto,Mgoogle/protobuf/any.proto=github.com/gogo/protobuf/types${EXTRA_PROTOC_M:+,${EXTRA_PROTOC_M}}:." \
   "${@:3}"
 }
 
@@ -117,11 +123,18 @@ generate_with_thriftrw() {
   thriftrw --pkg-prefix=go.uber.org/yarpc/encoding/thrift --out=encoding/thrift encoding/thrift/internal.thrift
   thriftrw --pkg-prefix=go.uber.org/yarpc/serialize --out=serialize serialize/internal.thrift
 
-  thriftrw --no-recurse --plugin=yarpc --pkg-prefix=go.uber.org/yarpc/encoding/thrift/thriftrw-plugin-yarpc/internal/tests --out=encoding/thrift/thriftrw-plugin-yarpc/internal/tests encoding/thrift/thriftrw-plugin-yarpc/internal/tests/extends.thrift
-  thriftrw --no-recurse --plugin=yarpc --pkg-prefix=go.uber.org/yarpc/encoding/thrift/thriftrw-plugin-yarpc/internal/tests --out=encoding/thrift/thriftrw-plugin-yarpc/internal/tests encoding/thrift/thriftrw-plugin-yarpc/internal/tests/common.thrift
-  thriftrw --no-recurse --plugin=yarpc --pkg-prefix=go.uber.org/yarpc/encoding/thrift/thriftrw-plugin-yarpc/internal/tests --out=encoding/thrift/thriftrw-plugin-yarpc/internal/tests encoding/thrift/thriftrw-plugin-yarpc/internal/tests/atomic.thrift
-  thriftrw --no-recurse --plugin=yarpc --pkg-prefix=go.uber.org/yarpc/encoding/thrift/thriftrw-plugin-yarpc/internal/tests --out=encoding/thrift/thriftrw-plugin-yarpc/internal/tests encoding/thrift/thriftrw-plugin-yarpc/internal/tests/NOSERVICES.thrift
-  thriftrw --no-recurse --plugin="yarpc --sanitize-tchannel" --pkg-prefix=go.uber.org/yarpc/encoding/thrift/thriftrw-plugin-yarpc/internal/tests --out=encoding/thrift/thriftrw-plugin-yarpc/internal/tests encoding/thrift/thriftrw-plugin-yarpc/internal/tests/weather.thrift
+  # The thriftrw-plugin-yarpc fixtures live under internal/tests/ but
+  # WITHSERVICES.thrift includes ../random_pkg/shared.thrift, which sits
+  # outside internal/tests/. thriftrw refuses to resolve includes that
+  # leave --thrift-root, so we set the root one level up at internal/
+  # and keep --pkg-prefix in sync.
+  thriftrw --no-recurse --plugin=yarpc --pkg-prefix=go.uber.org/yarpc/encoding/thrift/thriftrw-plugin-yarpc/internal --thrift-root=encoding/thrift/thriftrw-plugin-yarpc/internal --out=encoding/thrift/thriftrw-plugin-yarpc/internal encoding/thrift/thriftrw-plugin-yarpc/internal/tests/extends.thrift
+  thriftrw --no-recurse --plugin=yarpc --pkg-prefix=go.uber.org/yarpc/encoding/thrift/thriftrw-plugin-yarpc/internal --thrift-root=encoding/thrift/thriftrw-plugin-yarpc/internal --out=encoding/thrift/thriftrw-plugin-yarpc/internal encoding/thrift/thriftrw-plugin-yarpc/internal/tests/common.thrift
+  thriftrw --no-recurse --plugin=yarpc --pkg-prefix=go.uber.org/yarpc/encoding/thrift/thriftrw-plugin-yarpc/internal --thrift-root=encoding/thrift/thriftrw-plugin-yarpc/internal --out=encoding/thrift/thriftrw-plugin-yarpc/internal encoding/thrift/thriftrw-plugin-yarpc/internal/tests/atomic.thrift
+  thriftrw --no-recurse --plugin=yarpc --pkg-prefix=go.uber.org/yarpc/encoding/thrift/thriftrw-plugin-yarpc/internal --thrift-root=encoding/thrift/thriftrw-plugin-yarpc/internal --out=encoding/thrift/thriftrw-plugin-yarpc/internal encoding/thrift/thriftrw-plugin-yarpc/internal/tests/NOSERVICES.thrift
+  thriftrw --no-recurse --plugin=yarpc --pkg-prefix=go.uber.org/yarpc/encoding/thrift/thriftrw-plugin-yarpc/internal --thrift-root=encoding/thrift/thriftrw-plugin-yarpc/internal --out=encoding/thrift/thriftrw-plugin-yarpc/internal encoding/thrift/thriftrw-plugin-yarpc/internal/tests/WITHSERVICES.thrift
+  thriftrw --no-recurse --plugin="yarpc --sanitize-tchannel" --pkg-prefix=go.uber.org/yarpc/encoding/thrift/thriftrw-plugin-yarpc/internal --thrift-root=encoding/thrift/thriftrw-plugin-yarpc/internal --out=encoding/thrift/thriftrw-plugin-yarpc/internal encoding/thrift/thriftrw-plugin-yarpc/internal/tests/weather.thrift
+  thriftrw --no-recurse --plugin=yarpc --pkg-prefix=go.uber.org/yarpc/encoding/thrift/thriftrw-plugin-yarpc/internal --thrift-root=encoding/thrift/thriftrw-plugin-yarpc/internal --out=encoding/thrift/thriftrw-plugin-yarpc/internal encoding/thrift/thriftrw-plugin-yarpc/internal/random_pkg/shared.thrift
   thriftrw --no-recurse --plugin=yarpc --pkg-prefix=go.uber.org/yarpc/encoding/thrift/internal/observabilitytest --out=encoding/thrift/internal/observabilitytest encoding/thrift/internal/observabilitytest/test.thrift
 }
 
@@ -140,6 +153,20 @@ generate_with_protoc_all() {
   protoc_all internal/crossdock/crossdockpb/crossdock.proto
   protoc_all internal/examples/streaming/stream.proto
   protoc_all internal/prototest/examplepb/example.proto
+
+  # Test fixtures for the yarpc-go plugin's (uber.security.engsec.utoken.annotations.actor_uuid)
+  # support. annotations.proto only defines the extension and so does not need
+  # the yarpc-go plugin run on it; withuuid.proto exercises emission of the
+  # ActorUUID() accessor on annotated messages.
+  #
+  # withuuid.proto imports annotations.proto, whose go_package is the bare
+  # name "annotations"; map it to its full module import path so the
+  # generated withuuid.pb.go references it as
+  # go.uber.org/yarpc/.../annotations rather than an unqualified path.
+  # It also imports google/protobuf/wrappers.proto, mapped to gogo's types.
+  protoc_go encoding/protobuf/protoc-gen-yarpc-go/internal/tests/annotations/annotations.proto
+  EXTRA_PROTOC_M="Mencoding/protobuf/protoc-gen-yarpc-go/internal/tests/annotations/annotations.proto=go.uber.org/yarpc/encoding/protobuf/protoc-gen-yarpc-go/internal/tests/annotations,Mgoogle/protobuf/wrappers.proto=github.com/gogo/protobuf/types" \
+    protoc_all encoding/protobuf/protoc-gen-yarpc-go/internal/tests/withuuid/withuuid.proto
 }
 
 generate_with_protoc_all_v2() {

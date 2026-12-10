@@ -38,6 +38,7 @@ import (
 	yarpctls "go.uber.org/yarpc/api/transport/tls"
 	"go.uber.org/yarpc/internal/inboundmiddleware"
 	"go.uber.org/yarpc/internal/interceptor"
+	"go.uber.org/yarpc/internal/peeraddr"
 	"go.uber.org/yarpc/internal/tracinginterceptor"
 	"go.uber.org/yarpc/pkg/lifecycle"
 	"go.uber.org/yarpc/transport/internal/tls/dialer"
@@ -73,10 +74,12 @@ type Transport struct {
 	dialer            func(ctx context.Context, network, hostPort string) (net.Conn, error)
 	newResponseWriter func(inboundCallResponse, tchannel.Format, headerCase) responseWriter
 
-	connTimeout         time.Duration
-	connectorsGroup     sync.WaitGroup
-	connBackoffStrategy backoffapi.Strategy
-	headerCase          headerCase
+	connTimeout                 time.Duration
+	connectorsGroup             sync.WaitGroup
+	connBackoffStrategy         backoffapi.Strategy
+	propagateCancel             bool
+	sendCancelOnContextCanceled bool
+	headerCase                  headerCase
 
 	peers map[string]*tchannelPeer
 
@@ -148,6 +151,8 @@ func (o transportOptions) newTransport() *Transport {
 		dialer:                         o.dialer,
 		connTimeout:                    o.connTimeout,
 		connBackoffStrategy:            o.connBackoffStrategy,
+		propagateCancel:                o.propagateCancel,
+		sendCancelOnContextCanceled:    o.sendCancelOnContextCanceled,
 		peers:                          make(map[string]*tchannelPeer),
 		tracer:                         tracer,
 		logger:                         logger,
@@ -186,13 +191,15 @@ func (t *Transport) retainPeer(pid peer.Identifier, sub peer.Subscriber, ch *tch
 
 // **NOTE** should only be called while the lock write mutex is acquired
 func (t *Transport) getOrCreatePeer(pid peer.Identifier, ch *tchannel.Channel) *tchannelPeer {
-	addr := pid.Identifier()
-	if p, ok := t.peers[addr]; ok {
+	mapKey := pid.Identifier()
+	if p, ok := t.peers[mapKey]; ok {
 		return p
 	}
 
-	p := newPeer(addr, t, ch)
-	t.peers[addr] = p
+	realAddr := peeraddr.Address(pid.Identifier())
+	p := newPeer(realAddr, t, ch)
+	t.peers[mapKey] = p
+
 	// Start a peer connection loop
 	t.connectorsGroup.Add(1)
 	go p.maintainConnection()
@@ -244,7 +251,8 @@ func (t *Transport) start() error {
 	}
 
 	chopts := tchannel.ChannelOptions{
-		Tracer: t.tracer,
+		DefaultConnectionOptions: t.channelConnectionOptions(),
+		Tracer:                   t.tracer,
 		Handler: handler{
 			router:                         t.router,
 			tracer:                         t.tracer,
@@ -321,6 +329,13 @@ func (t *Transport) start() error {
 	return nil
 }
 
+func (t *Transport) channelConnectionOptions() tchannel.ConnectionOptions {
+	return tchannel.ConnectionOptions{
+		PropagateCancel:             t.propagateCancel,
+		SendCancelOnContextCanceled: t.sendCancelOnContextCanceled,
+	}
+}
+
 // Stop stops the TChannel transport. It starts rejecting incoming requests
 // and draining connections before closing them.
 // In a future version of YARPC, Stop will block until the underlying channel
@@ -344,16 +359,18 @@ func (t *Transport) IsRunning() bool {
 }
 
 // onPeerStatusChanged receives notifications from TChannel Channel when any
-// peer's status changes.
+// peer's status changes. For duplicate peer support, this notifies all YARPC
+// peers that share the same real network address.
 func (t *Transport) onPeerStatusChanged(tp *tchannel.Peer) {
 	t.lock.Lock()
 	defer t.lock.Unlock()
 
-	p, ok := t.peers[tp.HostPort()]
-	if !ok {
-		return
+	// get map key values
+	for _, peer := range t.peers {
+		if peer.addr == tp.HostPort() {
+			peer.notifyConnectionStatusChanged()
+		}
 	}
-	p.notifyConnectionStatusChanged()
 }
 
 // CreateTLSOutboundChannel creates a outbound channel for managing tls

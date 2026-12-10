@@ -21,6 +21,7 @@
 package http
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -32,6 +33,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"golang.org/x/net/http2"
@@ -66,6 +68,12 @@ func TestTransportNamer(t *testing.T) {
 
 	t.Run("outbound is http2", func(t *testing.T) {
 		assert.Equal(t, TransportHTTP2Name, NewOutbound(nil, UseHTTP2()).TransportName())
+	})
+}
+
+func TestNewOutboundHTTP2WithTLSPanics(t *testing.T) {
+	require.PanicsWithValue(t, "http2 with tls is not supported", func() {
+		NewOutbound(nil, UseHTTP2(), OutboundTLSConfiguration(&tls.Config{}))
 	})
 }
 
@@ -121,6 +129,745 @@ func TestCreateRequest(t *testing.T) {
 	}
 }
 
+func TestCreateRequestContentLength(t *testing.T) {
+	payload := []byte("some-payload")
+	tests := []struct {
+		desc              string
+		http1             bool
+		body              io.Reader
+		bodySize          int
+		wantContentLength int64
+	}{
+		{
+			desc:              "bytes.Reader is sized by net/http",
+			body:              bytes.NewReader(payload),
+			bodySize:          len(payload),
+			wantContentLength: int64(len(payload)),
+		},
+		{
+			desc:              "net/http size wins over a mismatched BodySize",
+			body:              bytes.NewReader(payload),
+			bodySize:          1,
+			wantContentLength: int64(len(payload)),
+		},
+		{
+			desc:              "unsized ReadCloser uses BodySize",
+			body:              io.NopCloser(bytes.NewReader(payload)),
+			bodySize:          len(payload),
+			wantContentLength: int64(len(payload)),
+		},
+		{
+			desc:              "unsized ReadCloser without BodySize stays unknown",
+			body:              io.NopCloser(bytes.NewReader(payload)),
+			bodySize:          0,
+			wantContentLength: 0,
+		},
+		{
+			desc:              "no body",
+			body:              nil,
+			bodySize:          0,
+			wantContentLength: 0,
+		},
+		{
+			desc:              "http1: unsized ReadCloser does not use BodySize",
+			http1:             true,
+			body:              io.NopCloser(bytes.NewReader(payload)),
+			bodySize:          len(payload),
+			wantContentLength: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.desc, func(t *testing.T) {
+			o := &Outbound{urlTemplate: defaultURLTemplate, useHTTP2: !tt.http1}
+			hreq, err := o.createRequest(&transport.Request{
+				Body:     tt.body,
+				BodySize: tt.bodySize,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantContentLength, hreq.ContentLength)
+		})
+	}
+}
+
+func getBenchRequest() *transport.Request {
+	return &transport.Request{
+		Caller:    "caller",
+		Service:   "service",
+		Encoding:  raw.Encoding,
+		Procedure: "some-procedure",
+		Body:      strings.NewReader("some-payload"),
+	}
+}
+
+func getBenchRequestWith(headers transport.Headers) *transport.Request {
+	treq := getBenchRequest()
+	treq.Headers = headers
+	return treq
+}
+
+// BenchmarkCreateRequest evaluates performance of outbound.CreateRequest().
+func BenchmarkCreateRequest(b *testing.B) {
+	out := &Outbound{urlTemplate: defaultURLTemplate}
+	var (
+		blackholeReq *http.Request
+		blackholeErr error
+	)
+
+	headers := transport.HeadersFromMap(map[string]string{
+		"app-key1": "app-val1",
+		"app-key2": "app-val2",
+	})
+	benchs := []struct {
+		name string
+		treq *transport.Request
+	}{
+		{
+			name: "no headers",
+			treq: getBenchRequest(),
+		},
+		{
+			name: "with app headers",
+			treq: getBenchRequestWith(headers),
+		},
+	}
+	for _, bb := range benchs {
+		b.Run(bb.name, func(b *testing.B) {
+			b.ResetTimer()
+			for range b.N {
+				blackholeReq, blackholeErr = out.createRequest(bb.treq)
+			}
+			b.StopTimer()
+		})
+	}
+
+	_ = blackholeReq
+	_ = blackholeErr
+}
+
+// BenchmarkRequestGetBody evaluates performance of http.Request.GetBody() returned by outbound.CreateRequest().
+func BenchmarkRequestGetBody(b *testing.B) {
+	out := &Outbound{urlTemplate: defaultURLTemplate}
+	var (
+		blackholeBytes []byte
+		blackholeErr   error
+	)
+
+	benchs := []struct {
+		name    string
+		reqBody io.Reader
+		execs   int // Number of times to call the GetBody function
+	}{
+		{
+			name:    "happy path: one Body read, no GetBody calls, valid Request.Body",
+			reqBody: strings.NewReader("some-payload"),
+			execs:   0,
+		},
+		{
+			name:    "sad path: one Body read, one GetBody calls, valid Request.Body",
+			reqBody: strings.NewReader("some-payload"),
+			execs:   1,
+		},
+		{
+			name:    "saddest path: one Body read, multiple GetBody calls, valid Request.Body",
+			reqBody: strings.NewReader("some-payload"),
+			execs:   5,
+		},
+	}
+	for _, bb := range benchs {
+		b.Run(bb.name, func(b *testing.B) {
+			treq := getBenchRequest()
+			treq.Body = bb.reqBody
+			hreq, _ := out.createRequest(treq)
+			b.ResetTimer()
+			for range b.N {
+				// Simulate first read of net/http.Request.Body
+				blackholeBytes, blackholeErr = io.ReadAll(hreq.Body)
+
+				// Simulate subsequent reads via GetBody
+				for i := 0; i < bb.execs; i++ {
+					ioCloser, err := hreq.GetBody()
+					blackholeErr = err
+					blackholeBytes, blackholeErr = io.ReadAll(ioCloser)
+				}
+			}
+			b.StopTimer()
+		})
+	}
+
+	_ = blackholeBytes
+	_ = blackholeErr
+}
+
+// readCounter is an interface that allows testing the number of reads from a io.Reader.
+type readCounter interface {
+	// Returns the number of times Read() has been called.
+	Count() int
+}
+
+// counterReader is a io.Reader wrapper that keeps track of Read operations.
+type counterReader struct {
+	count int
+	src   io.Reader
+}
+
+// Count implements the readCounter interface.
+func (c *counterReader) Count() int {
+	return c.count
+}
+
+// Read implements the io.Reader interface.
+func (c *counterReader) Read(p []byte) (int, error) {
+	n, err := c.src.Read(p)
+	// Only count actual successful reads (io.ReadAll makes 2 calls to Read, second fails w/ 0 bytes & EOF error)
+	if n > 0 && err == nil {
+		c.count++
+	}
+	return n, err
+}
+
+// counterReadSeeker is a io.ReadSeeker wrapper that keeps track of Read operations.
+type counterReadSeeker struct {
+	cr counterReader
+}
+
+// Count implements the readCounter interface.
+func (c *counterReadSeeker) Count() int {
+	return c.cr.Count()
+}
+
+// Read implements the io.Reader interface.
+func (c *counterReadSeeker) Read(p []byte) (int, error) {
+	return c.cr.Read(p)
+}
+
+// Seek implements the io.Seeker interface.
+func (c *counterReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	return c.cr.src.(io.Seeker).Seek(offset, whence)
+}
+
+var (
+	_ readCounter = (*counterReader)(nil)
+	_ readCounter = (*counterReadSeeker)(nil)
+	_ io.Reader   = (*counterReader)(nil)
+	_ io.Reader   = (*counterReadSeeker)(nil)
+	_ io.Seeker   = (*counterReadSeeker)(nil)
+)
+
+// TestNeedGetBodyHelper validates alignment between net/http.NewRequest implementation and YARPC GetBody fallback.
+func TestNeedGetBodyHelper(t *testing.T) {
+	const (
+		somePayload = "some-payload"
+	)
+
+	tests := []struct {
+		name    string
+		treq    *transport.Request
+		outcome bool
+	}{
+		{
+			name:    "nil request",
+			treq:    nil,
+			outcome: false,
+		},
+		{
+			name:    "nil body",
+			treq:    &transport.Request{},
+			outcome: false,
+		},
+		{
+			name: "bytes.Buffer: valid body for net/http",
+			treq: &transport.Request{
+				Body: bytes.NewBufferString(somePayload),
+			},
+			outcome: false,
+		},
+		{
+			name: "bytes.Reader: valid body for net/http",
+			treq: &transport.Request{
+				Body: bytes.NewReader([]byte(somePayload)),
+			},
+			outcome: false,
+		},
+		{
+			name: "strings.Reader: valid body for net/http",
+			treq: &transport.Request{
+				Body: strings.NewReader(somePayload),
+			},
+			outcome: false,
+		},
+		{
+			name: "io.ReadSeeker: invalid body for net/http",
+			treq: &transport.Request{
+				Body: &counterReadSeeker{
+					cr: counterReader{
+						src: strings.NewReader(somePayload),
+					},
+				},
+			},
+			outcome: true, // ensureGetBody is needed to fix this
+		},
+		{
+			name: "io.Reader only: invalid body for net/http",
+			treq: &transport.Request{
+				Body: &counterReader{src: strings.NewReader(somePayload)},
+			},
+			outcome: true, // ensureGetBody is needed to fix this
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			needed := needBodyHelper(tt.treq)
+			require.Equal(t, tt.outcome, needed, "unexpected outcome from needBodyHelper")
+
+			if tt.treq == nil || tt.treq.Body == nil {
+				return
+			}
+
+			// Check alignment w.r.t. net/http.NewRequest implementation
+			hreq, err := http.NewRequest("POST", defaultURLTemplate.String(), tt.treq.Body)
+			require.NoError(t, err)
+			if needed {
+				require.Nil(t, hreq.GetBody, "GetBody needed by needBodyHelper() but found on net/http.Request")
+			} else {
+				require.NotNil(t, hreq.GetBody, "GetBody not needed by needBodyHelper() but not found on net/http.Request")
+			}
+		})
+	}
+}
+
+// TestNewGetBodyHelper validates constructor for bodyHelper.
+func TestNewGetBodyHelper(t *testing.T) {
+	tests := []struct {
+		name    string
+		treq    *transport.Request
+		wantErr bool
+	}{
+		{
+			name:    "nil body",
+			treq:    &transport.Request{},
+			wantErr: true,
+		},
+		{
+			name: "io.ReadSeeker: valid body",
+			treq: &transport.Request{
+				Body: &counterReadSeeker{
+					cr: counterReader{
+						src: strings.NewReader("some-payload"),
+					}},
+			},
+			wantErr: false,
+		},
+		{
+			name: "io.Reader only: valid body",
+			treq: &transport.Request{
+				Body: &counterReader{src: strings.NewReader("some-payload")},
+			},
+			wantErr: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			isSeeker := false
+			if tt.treq.Body != nil {
+				_, isSeeker = tt.treq.Body.(io.ReadSeeker)
+			}
+
+			// Store original body
+			ogBody := tt.treq.Body
+			h, err := newBodyHelper(tt.treq)
+			if tt.wantErr {
+				require.Error(t, err)
+				require.Nil(t, h)
+				return
+			}
+
+			require.NoError(t, err)
+			require.NotNil(t, h)
+
+			// Internals check: not initialized
+			if isSeeker {
+				assert.Nil(t, h.buf, "buf should be nil before first GetBody call")
+			} else {
+				assert.NotNil(t, h.buf, "buf should be non-nil before first GetBody call")
+			}
+			assert.Nil(t, h.reader, "reader should be nil before first GetBody call")
+			assert.Equal(t, isSeeker, h.mustRewind, "unexpected mustRewind value before first GetBody call")
+			// Reader check: no reads
+			assert.Equal(t, 0, ogBody.(readCounter).Count(), "no reads before first GetBody call")
+		})
+	}
+}
+
+// TestGetBodyHelper_Init validates initialization of bodyHelper.
+func TestGetBodyHelper_Init(t *testing.T) {
+	tests := []struct {
+		name     string
+		treq     *transport.Request
+		inits    int
+		wantErrs int // Number of expected errors from Init() calls
+	}{
+		{
+			name: "io.ReadSeeker: single init",
+			treq: &transport.Request{
+				Body: &counterReadSeeker{
+					cr: counterReader{
+						src: strings.NewReader("some-payload"),
+					}},
+			},
+			inits:    1,
+			wantErrs: 0,
+		},
+		{
+			name: "io.Reader only: single init",
+			treq: &transport.Request{
+				Body: &counterReader{src: strings.NewReader("some-payload")},
+			},
+			inits:    1,
+			wantErrs: 1, // io.TeeReader cannot populate buffer without a treq.Body.Read first
+		},
+		{
+			name: "io.ReadSeeker: multiple inits",
+			treq: &transport.Request{
+				Body: &counterReadSeeker{
+					cr: counterReader{
+						src: strings.NewReader("some-payload"),
+					},
+				},
+			},
+			inits:    5,
+			wantErrs: 0,
+		},
+		{
+			name: "io.Reader only: multiple inits",
+			treq: &transport.Request{
+				Body: &counterReader{src: strings.NewReader("some-payload")},
+			},
+			inits:    5,
+			wantErrs: 5, // io.TeeReader cannot populate buffer without a treq.Body.Read first
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			isSeeker := false
+			if tt.treq.Body != nil {
+				_, isSeeker = tt.treq.Body.(io.ReadSeeker)
+			}
+
+			// Store original body
+			ogBody := tt.treq.Body
+			h, err := newBodyHelper(tt.treq)
+			require.NotNil(t, h)
+			require.NoError(t, err)
+			seenErrs := 0
+			for i := 0; i < tt.inits; i++ {
+				err := h.Init()
+				if err != nil {
+					seenErrs++
+				}
+			}
+			require.Equal(t, tt.wantErrs, seenErrs, "unexpected number of errors from Init() calls")
+
+			// Internals check: initialized
+			if isSeeker {
+				assert.Nil(t, h.buf, "buf should be nil after Init")
+				assert.True(t, h.mustRewind, "mustRewind should be true after Init and before Read")
+			} else {
+				assert.NotNil(t, h.buf, "buf should be non-nil after Init")
+				assert.Empty(t, h.buf, "buf should be empty after Init and before Read")
+				assert.False(t, h.mustRewind, "mustRewind should be false after Init and before Read")
+			}
+
+			// Reader is only initialized if no Init() call returned an error
+			if tt.wantErrs == 0 {
+				assert.NotNil(t, h.reader, "reader should be non-nil after Init")
+			} else {
+				assert.Nil(t, h.reader, "reader should be nil after Init if any Init() call returned an error")
+			}
+			// Reader check: no reads
+			assert.Equal(t, 0, ogBody.(readCounter).Count(), "no reads before first GetBody call")
+		})
+	}
+}
+
+// TestGetBodyHelper_Read validates read & rewind functionalities from bodyHelper.
+func TestGetBodyHelper_Read(t *testing.T) {
+	const (
+		somePayload = "some-payload"
+	)
+
+	tests := []struct {
+		name    string
+		treq    *transport.Request
+		reads   int    // Number of Read calls to make on a bodyHelper
+		wantEOF []bool // Expected EOF status from io.ReadAll on a bodyHelper; must be same length as "reads"
+	}{
+		{
+			name: "io.ReadSeeker: single read",
+			treq: &transport.Request{
+				Body: &counterReadSeeker{
+					cr: counterReader{
+						src: strings.NewReader(somePayload),
+					},
+				},
+			},
+			reads:   1,
+			wantEOF: []bool{false},
+		},
+		{
+			name: "io.Reader only: single read",
+			treq: &transport.Request{
+				Body: &counterReader{src: strings.NewReader(somePayload)},
+			},
+			reads:   1,
+			wantEOF: []bool{true}, // io.TeeReader cannot populate buffer without a treq.Body.Read first
+		},
+		{
+			name: "io.ReadSeeker: first read succeeds, subsequent ones fail with EOF",
+			treq: &transport.Request{
+				Body: &counterReadSeeker{
+					cr: counterReader{
+						src: strings.NewReader(somePayload),
+					},
+				},
+			},
+			reads:   5,
+			wantEOF: []bool{false, true, true, true, true},
+		},
+		{
+			name: "io.Reader only: first read succeeds, subsequent ones fail with EOF",
+			treq: &transport.Request{
+				Body: &counterReader{src: strings.NewReader(somePayload)},
+			},
+			reads:   5,
+			wantEOF: []bool{true, true, true, true, true}, // io.TeeReader cannot populate buffer without a treq.Body.Read first
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Test sanity check
+			if tt.reads != len(tt.wantEOF) {
+				t.Fatalf("test case misconfigured: mismatch between reads=%d and wantEOF=%d", tt.reads, len(tt.wantEOF))
+			}
+
+			expected, _ := io.ReadAll(strings.NewReader(somePayload))
+
+			// Store original body
+			ogBody := tt.treq.Body
+			h, err := newBodyHelper(tt.treq)
+			require.NotNil(t, h)
+			require.NoError(t, err)
+			for i := 0; i < tt.reads; i++ {
+				data, err := io.ReadAll(h)
+				// io.ReadAll does not report EOF as error, but returns empty data slice
+				if tt.wantEOF[i] {
+					require.Empty(t, data, "expected empty data on read %d", i+1)
+					continue
+				}
+				require.NoError(t, err, "unexpected error on read %d", i+1)
+				assert.Equal(t, expected, data, "read data mismatch on read %d", i+1)
+				// Reader check: only one read from actual source
+				assert.Equal(t, 1, ogBody.(readCounter).Count(), "should only have read once regardless of multiple Read calls")
+			}
+		})
+	}
+}
+
+// TestGetBodyHelper_NewGetBody validates constructor for GetBody function.
+func TestGetBodyHelper_NewGetBody(t *testing.T) {
+	const (
+		somePayload = "some-payload"
+	)
+
+	tests := []struct {
+		name         string
+		treq         *transport.Request
+		wantErr      bool
+		execs        int // Number of times to call the GetBody function
+		wantExecErrs int // Number of expected errors from GetBody function calls
+		wantReads    int // Number of expected reads from the original reader
+	}{
+		{
+			name:         "nil body",
+			treq:         &transport.Request{},
+			wantErr:      true,
+			execs:        0, // Test case ends before reaching this point
+			wantExecErrs: 0, // Test case ends before reaching this point
+			wantReads:    0, // Test case ends before reaching this point
+		},
+		{
+			name: "io.ReadSeeker: valid body, single GetBody call",
+			treq: &transport.Request{
+				Body: &counterReadSeeker{
+					cr: counterReader{
+						src: strings.NewReader(somePayload),
+					},
+				},
+			},
+			wantErr:      false,
+			execs:        1,
+			wantExecErrs: 0,
+			wantReads:    1, // Single read from original reader
+		},
+		{
+			name: "io.Reader only: valid body, single GetBody call",
+			treq: &transport.Request{
+				Body: &counterReader{src: strings.NewReader(somePayload)},
+			},
+			wantErr:      false, // Will not fail in creating a GetBody function, but:
+			execs:        1,     // This exec call ends with error because...
+			wantExecErrs: 1,     // ... io.TeeReader cannot populate buffer without a treq.Body.Read first
+			wantReads:    0,     // Original reader is never read from
+		},
+		{
+			name: "io.ReadSeeker: valid body, multiple GetBody calls",
+			treq: &transport.Request{
+				Body: &counterReadSeeker{
+					cr: counterReader{
+						src: strings.NewReader(somePayload),
+					},
+				},
+			},
+			wantErr:      false,
+			execs:        5,
+			wantExecErrs: 0,
+			wantReads:    5, // These include rewinds on original reader
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			isSeeker := false
+			if tt.treq.Body != nil {
+				_, isSeeker = tt.treq.Body.(io.ReadSeeker)
+			}
+
+			// Store original body
+			ogBody := tt.treq.Body
+			h, err := newBodyHelper(tt.treq)
+			if tt.wantErr {
+				require.Error(t, err)
+				require.Nil(t, h)
+				return
+			}
+
+			require.NoError(t, err)
+			require.NotNil(t, h)
+
+			getBodyFn := h.NewGetBody()
+			if tt.wantErr {
+				require.Nil(t, getBodyFn)
+				return
+			}
+			require.NotNil(t, getBodyFn)
+			expected, _ := io.ReadAll(strings.NewReader(somePayload))
+
+			// Reader check: no reads before first GetBody call
+			if isSeeker {
+				assert.Equal(t, 0, tt.treq.Body.(readCounter).Count(), "no reads before first GetBody call")
+			}
+			seenErrs := 0
+			for i := 0; i < tt.execs; i++ {
+				// GetBody call internally rewinds the reader
+				ioCloser, err := getBodyFn()
+				if err != nil {
+					seenErrs++
+					if tt.wantExecErrs > 0 {
+						continue
+					}
+				}
+				assert.NoError(t, err, "unexpected error on GetBody call %d", i+1)
+				data, err := io.ReadAll(ioCloser)
+				require.NoError(t, err, "unexpected error on read call %d", i+1)
+				assert.Equal(t, expected, data, "read data mismatch on call %d", i+1)
+			}
+			require.Equal(t, tt.wantExecErrs, seenErrs, "unexpected number of errors from GetBody calls")
+			// Reader check
+			assert.Equal(t, tt.wantReads, ogBody.(readCounter).Count(), "unexpected number of reads from original reader after multiple GetBody calls")
+		})
+	}
+}
+
+// TestGetBodyHelper_EnsureGetBody validates that a GetBody function is properly attached to the net/http.Request when needed.
+func TestGetBodyHelper_EnsureGetBody(t *testing.T) {
+	const (
+		somePayload = "some-payload"
+	)
+
+	tests := []struct {
+		name       string
+		hreq       *http.Request
+		treq       *transport.Request
+		hasGetBody bool // Whether net/http.Request.GetBody is populated after EnsureGetBody() call
+	}{
+		{
+			name:       "missing GetBody, nil transport.Request.Body",
+			hreq:       &http.Request{},
+			treq:       &transport.Request{},
+			hasGetBody: false,
+		},
+		{
+			name: "not overwriting existing GetBody",
+			hreq: &http.Request{
+				GetBody: func() (io.ReadCloser, error) {
+					return io.NopCloser(strings.NewReader(somePayload)), nil
+				},
+			},
+			treq: &transport.Request{
+				Body: &counterReader{src: strings.NewReader(somePayload)},
+			},
+			hasGetBody: true,
+		},
+		{
+			name: "missing GetBody, io.ReadSeeker transport.Request.Body",
+			hreq: &http.Request{},
+			treq: &transport.Request{
+				Body: &counterReadSeeker{
+					cr: counterReader{
+						src: strings.NewReader(somePayload),
+					},
+				},
+			},
+			hasGetBody: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Create helper if needed
+			var helper *bodyHelper
+			if needBodyHelper(tt.treq) {
+				h, err := newBodyHelper(tt.treq)
+				require.NoError(t, err)
+				require.NotNil(t, h)
+				helper = h
+			}
+
+			// Follows what createRequest() does
+			if helper != nil {
+				err := helper.EnsureGetBody(tt.hreq)
+				require.NoError(t, err, "unexpected error from EnsureGetBody()")
+			}
+
+			if tt.hasGetBody {
+				require.NotNil(t, tt.hreq.GetBody, "expected GetBody to be populated on net/http.Request")
+			} else {
+				require.Nil(t, tt.hreq.GetBody, "expected GetBody to be nil on net/http.Request")
+			}
+		})
+	}
+}
+
 func TestCallWithHTTP2(t *testing.T) {
 	t.Run("success - http2 client with http2 server", func(t *testing.T) {
 		handler := http.HandlerFunc(
@@ -169,7 +916,6 @@ func TestCallWithHTTP2(t *testing.T) {
 			if err := out.Stop(); err != nil {
 				t.Logf("failed to stop outbound: %v", err)
 			}
-			out.client.CloseIdleConnections()
 		})
 
 		ctx, cancel := context.WithTimeout(context.Background(), testtime.Second)
@@ -300,7 +1046,6 @@ func TestCallWithHTTP2(t *testing.T) {
 			if err := out.Stop(); err != nil {
 				t.Logf("failed to stop outbound: %v", err)
 			}
-			out.client.CloseIdleConnections()
 		})
 
 		ctx, cancel := context.WithTimeout(context.Background(), testtime.Second)
@@ -507,6 +1252,53 @@ func TestCallOneWayFailWithCtxCancelled(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, yarpcerrors.CodeCancelled, yarpcerrors.FromError(err).Code())
 	require.Nil(t, ack)
+}
+
+func TestHTTP2OutboundLifecycleErrorCodes(t *testing.T) {
+	newRequest := func(t *testing.T) (*http.Request, *transport.Request, context.Context, context.CancelFunc) {
+		t.Helper()
+		hreq, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:1", strings.NewReader("world"))
+		require.NoError(t, err)
+		treq := &transport.Request{
+			Caller:    "caller",
+			Service:   "service",
+			Encoding:  raw.Encoding,
+			Procedure: "hello",
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), testtime.Second)
+		return hreq, treq, ctx, cancel
+	}
+
+	t.Run("peer released is unavailable", func(t *testing.T) {
+		tr := NewTransport()
+		require.NoError(t, tr.Start())
+		t.Cleanup(func() { assert.NoError(t, tr.Stop()) })
+		out := tr.NewSingleOutbound("http://127.0.0.1:1", UseHTTP2())
+		p := newPeer("127.0.0.1:1", tr)
+		p.Release()
+		hreq, treq, ctx, cancel := newRequest(t)
+		defer cancel()
+
+		_, err := out.doWithPeer(ctx, hreq, treq, time.Now(), testtime.Second, p, nil)
+		require.Error(t, err)
+		assert.Equal(t, yarpcerrors.CodeUnavailable, yarpcerrors.FromError(err).Code())
+		assert.ErrorIs(t, err, errH2PeerReleased)
+	})
+
+	t.Run("transport stopping is failed precondition", func(t *testing.T) {
+		tr := NewTransport()
+		require.NoError(t, tr.Start())
+		out := tr.NewSingleOutbound("http://127.0.0.1:1", UseHTTP2())
+		p := newPeer("127.0.0.1:1", tr)
+		require.NoError(t, tr.Stop())
+		hreq, treq, ctx, cancel := newRequest(t)
+		defer cancel()
+
+		_, err := out.doWithPeer(ctx, hreq, treq, time.Now(), testtime.Second, p, nil)
+		require.Error(t, err)
+		assert.Equal(t, yarpcerrors.CodeFailedPrecondition, yarpcerrors.FromError(err).Code())
+		assert.ErrorIs(t, err, errH2TransportStopping)
+	})
 }
 
 func TestAddReservedHeader(t *testing.T) {
@@ -1078,4 +1870,173 @@ func TestIsolatedSchemaChange(t *testing.T) {
 	assert.NotEqual(t, plainOutbound.urlTemplate, tlsOutbound.urlTemplate)
 	assert.Equal(t, "http", plainOutbound.urlTemplate.Scheme)
 	assert.Equal(t, "https", tlsOutbound.urlTemplate.Scheme)
+}
+
+// A proxy or load balancer in the request path can answer with a plain HTTP
+// error that carries no Rpc-Status header. The outbound must then derive the
+// YARPC code from the HTTP status alone.
+func TestGetYARPCErrorFromResponseWithoutRPCHeaders(t *testing.T) {
+	tests := []struct {
+		statusCode int
+		wantCode   yarpcerrors.Code
+	}{
+		{statusCode: http.StatusRequestTimeout, wantCode: yarpcerrors.CodeDeadlineExceeded},
+		{statusCode: http.StatusBadGateway, wantCode: yarpcerrors.CodeUnavailable},
+		{statusCode: http.StatusServiceUnavailable, wantCode: yarpcerrors.CodeUnavailable},
+		{statusCode: http.StatusGatewayTimeout, wantCode: yarpcerrors.CodeDeadlineExceeded},
+	}
+
+	for _, tt := range tests {
+		t.Run(strconv.Itoa(tt.statusCode), func(t *testing.T) {
+			const body = "body"
+			response := &http.Response{
+				StatusCode: tt.statusCode,
+				Header:     http.Header{},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}
+
+			_, err := getYARPCErrorFromResponse(&transport.Response{}, response, false)
+			require.Error(t, err)
+			assert.Equal(t, tt.wantCode, yarpcerrors.FromError(err).Code())
+			assert.Equal(t, body, yarpcerrors.FromError(err).Message())
+		})
+	}
+}
+
+// closeTrackingBody is a response body that records how often it was closed.
+type closeTrackingBody struct {
+	io.Reader
+	closeErr error
+	closed   int
+}
+
+func (b *closeTrackingBody) Close() error {
+	b.closed++
+	return b.closeErr
+}
+
+// A response body must be closed on every path out of getYARPCErrorFromResponse
+// that has consumed it, including when reading it fails: skipping Close leaks
+// the connection (or, for a pooled HTTP/2 connection, its stream slot).
+func TestGetYARPCErrorFromResponseClosesBody(t *testing.T) {
+	errRead := errors.New("connection reset")
+	errClose := errors.New("close failed")
+	readFails := func() io.Reader {
+		return io.MultiReader(strings.NewReader("part"), iotest.ErrReader(errRead))
+	}
+
+	tests := []struct {
+		name              string
+		bothResponseError bool
+		header            http.Header
+		body              *closeTrackingBody
+
+		wantClosed      int
+		wantCode        yarpcerrors.Code
+		wantMessage     string // substring of the error message
+		wantBodyHandled bool   // whether tres.Body is nil after the call
+	}{
+		{
+			name:        "single error, body read and closed",
+			header:      http.Header{},
+			body:        &closeTrackingBody{Reader: strings.NewReader("boom")},
+			wantClosed:  1,
+			wantCode:    yarpcerrors.CodeUnknown,
+			wantMessage: "boom",
+		},
+		{
+			name:        "single error, read fails",
+			header:      http.Header{},
+			body:        &closeTrackingBody{Reader: readFails()},
+			wantClosed:  1,
+			wantCode:    yarpcerrors.CodeInternal,
+			wantMessage: errRead.Error(),
+		},
+		{
+			name:        "single error, close fails",
+			header:      http.Header{},
+			body:        &closeTrackingBody{Reader: strings.NewReader("boom"), closeErr: errClose},
+			wantClosed:  1,
+			wantCode:    yarpcerrors.CodeInternal,
+			wantMessage: errClose.Error(),
+		},
+		{
+			name:        "single error, read and close fail",
+			header:      http.Header{},
+			body:        &closeTrackingBody{Reader: readFails(), closeErr: errClose},
+			wantClosed:  1,
+			wantCode:    yarpcerrors.CodeInternal,
+			wantMessage: errRead.Error(), // joined with the close error
+		},
+		{
+			name:              "both response error with details, body read and closed",
+			bothResponseError: true,
+			header:            http.Header{ErrorDetailsHeader: []string{"x"}},
+			body:              &closeTrackingBody{Reader: strings.NewReader("details")},
+			wantClosed:        1,
+			wantCode:          yarpcerrors.CodeUnknown,
+			wantBodyHandled:   true,
+		},
+		{
+			name:              "both response error with details, read fails",
+			bothResponseError: true,
+			header:            http.Header{ErrorDetailsHeader: []string{"x"}},
+			body:              &closeTrackingBody{Reader: readFails()},
+			wantClosed:        1,
+			wantCode:          yarpcerrors.CodeInternal,
+			wantMessage:       errRead.Error(),
+			wantBodyHandled:   true,
+		},
+		{
+			name:              "both response error with details, close fails",
+			bothResponseError: true,
+			header:            http.Header{ErrorDetailsHeader: []string{"x"}},
+			body:              &closeTrackingBody{Reader: strings.NewReader("details"), closeErr: errClose},
+			wantClosed:        1,
+			wantCode:          yarpcerrors.CodeInternal,
+			wantMessage:       errClose.Error(),
+			wantBodyHandled:   true,
+		},
+		{
+			// With no details header the body is not consumed here: it stays on
+			// tres for the caller, who receives both the response and the error.
+			name:              "both response error without details leaves the body to the caller",
+			bothResponseError: true,
+			header:            http.Header{ErrorMessageHeader: []string{"msg"}},
+			body:              &closeTrackingBody{Reader: strings.NewReader("payload")},
+			wantClosed:        0,
+			wantCode:          yarpcerrors.CodeUnknown,
+			wantMessage:       "msg",
+			wantBodyHandled:   false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			response := &http.Response{
+				StatusCode: http.StatusInternalServerError,
+				Header:     tt.header,
+				Body:       tt.body,
+			}
+			tres := &transport.Response{Body: tt.body}
+
+			gotRes, err := getYARPCErrorFromResponse(tres, response, tt.bothResponseError)
+
+			require.Error(t, err)
+			assert.Equal(t, tt.wantClosed, tt.body.closed, "number of times the body was closed")
+			assert.Equal(t, tt.wantCode, yarpcerrors.FromError(err).Code())
+			assert.Contains(t, yarpcerrors.FromError(err).Message(), tt.wantMessage)
+
+			if !tt.bothResponseError {
+				assert.Nil(t, gotRes, "a single error returns no response")
+				return
+			}
+			require.NotNil(t, gotRes)
+			if tt.wantBodyHandled {
+				assert.Nil(t, gotRes.Body, "a consumed body must not be left on the response")
+			} else {
+				assert.NotNil(t, gotRes.Body, "an unconsumed body stays on the response")
+			}
+		})
+	}
 }

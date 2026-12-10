@@ -23,7 +23,9 @@ package grpc_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,12 +37,14 @@ import (
 	"go.uber.org/yarpc/api/transport"
 	"go.uber.org/yarpc/internal/prototest/example"
 	"go.uber.org/yarpc/internal/prototest/examplepb"
+	yarpcpeer "go.uber.org/yarpc/peer"
 	"go.uber.org/yarpc/peer/hostport"
 	"go.uber.org/yarpc/peer/roundrobin"
 	"go.uber.org/yarpc/transport/grpc"
 	"go.uber.org/yarpc/x/yarpctest"
 	"go.uber.org/yarpc/x/yarpctest/api"
 	"go.uber.org/yarpc/x/yarpctest/types"
+	"go.uber.org/zap"
 )
 
 func TestStreamingWithNoCtxDeadline(t *testing.T) {
@@ -179,4 +183,114 @@ func TestFoo(t *testing.T) {
 		}),
 	)
 	request.Run(t)
+}
+
+// --- connection pool integration tests (public API only) ---
+
+// withPoolTestEnv starts a gRPC server+client pair with the given transport
+// options using only the public API, runs f, then tears everything down.
+func withPoolTestEnv(t *testing.T, opts []grpc.TransportOption, f func(set, get func(ctx context.Context, key, value string) error)) {
+	t.Helper()
+
+	const svcName = "example"
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	// Use a nop logger so goroutines that outlive the test (e.g. monitorConnWrapper
+	// draining after dispatcher.Stop()) cannot trigger zaptest's after-test panic.
+	opts = append(opts, grpc.Logger(zap.NewNop()))
+	trans := grpc.NewTransport(opts...)
+
+	chooser := yarpcpeer.NewSingle(hostport.PeerIdentifier(listener.Addr().String()), trans.NewDialer())
+	dispatcher := yarpc.NewDispatcher(yarpc.Config{
+		Name:     svcName,
+		Inbounds: yarpc.Inbounds{trans.NewInbound(listener)},
+		Outbounds: yarpc.Outbounds{
+			svcName: {ServiceName: svcName, Unary: trans.NewOutbound(chooser)},
+		},
+	})
+	dispatcher.Register(examplepb.BuildKeyValueYARPCProcedures(example.NewKeyValueYARPCServer()))
+	require.NoError(t, dispatcher.Start())
+	defer func() { assert.NoError(t, dispatcher.Stop()) }()
+
+	client := examplepb.NewKeyValueYARPCClient(dispatcher.ClientConfig(svcName))
+
+	set := func(ctx context.Context, key, value string) error {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		_, err := client.SetValue(ctx, &examplepb.SetValueRequest{Key: key, Value: value})
+		return err
+	}
+	get := func(ctx context.Context, key, _ string) error {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		_, err := client.GetValue(ctx, &examplepb.GetValueRequest{Key: key})
+		return err
+	}
+	f(set, get)
+}
+
+func TestConnectionPoolBasicRequest(t *testing.T) {
+	t.Parallel()
+	withPoolTestEnv(t, []grpc.TransportOption{
+		grpc.WithDynamicConnectionScaling(true),
+		grpc.MinConnections(2),
+		grpc.MaxConnections(5),
+	}, func(set, get func(ctx context.Context, key, value string) error) {
+		ctx := context.Background()
+		require.NoError(t, set(ctx, "foo", "bar"))
+		require.NoError(t, get(ctx, "foo", ""))
+	})
+}
+
+func TestConnectionPoolConcurrentRequests(t *testing.T) {
+	t.Parallel()
+	withPoolTestEnv(t, []grpc.TransportOption{
+		grpc.WithDynamicConnectionScaling(true),
+		grpc.MinConnections(2),
+		grpc.MaxConnections(5),
+	}, func(set, _ func(ctx context.Context, key, value string) error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		const concurrent = 20
+		errs := make([]error, concurrent)
+		var wg sync.WaitGroup
+		wg.Add(concurrent)
+		for i := range concurrent {
+			go func() {
+				defer wg.Done()
+				errs[i] = set(ctx, fmt.Sprintf("key-%d", i), "value")
+			}()
+		}
+		wg.Wait()
+		for i, err := range errs {
+			assert.NoError(t, err, "request %d should succeed", i)
+		}
+	})
+}
+
+func TestConnectionPoolDisabledFallback(t *testing.T) {
+	t.Parallel()
+	withPoolTestEnv(t, []grpc.TransportOption{
+		grpc.WithDynamicConnectionScaling(false),
+	}, func(set, get func(ctx context.Context, key, value string) error) {
+		ctx := context.Background()
+		require.NoError(t, set(ctx, "foo", "bar"))
+		require.NoError(t, get(ctx, "foo", ""))
+	})
+}
+
+func TestConnectionPoolMinimalSingleConnection(t *testing.T) {
+	t.Parallel()
+	withPoolTestEnv(t, []grpc.TransportOption{
+		grpc.WithDynamicConnectionScaling(true),
+		grpc.MinConnections(1),
+		grpc.MaxConnections(3),
+	}, func(set, get func(ctx context.Context, key, value string) error) {
+		ctx := context.Background()
+		require.NoError(t, set(ctx, "foo", "bar"))
+		require.NoError(t, get(ctx, "foo", ""))
+	})
 }

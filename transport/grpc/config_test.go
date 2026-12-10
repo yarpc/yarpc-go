@@ -129,6 +129,8 @@ func TestTransportSpec(t *testing.T) {
 		WantCustomContextDialer bool
 		Keepalive               *keepalive.ClientParameters
 		TLSConfig               bool
+		PoolMaxConnections      int
+		PoolDynamicScaling      *bool
 	}
 
 	type test struct {
@@ -145,16 +147,18 @@ func TestTransportSpec(t *testing.T) {
 	}
 
 	tests := []test{
+		// Inbound cases use port 0 so the OS picks a free port. Fixed ports in
+		// the ephemeral range collide with other tests' listeners.
 		{
 			desc:        "simple inbound",
-			inboundCfg:  attrs{"address": ":54567", "tls": attrs{"mode": "enforced"}},
-			wantInbound: &wantInbound{Address: ":54567", TLSMode: yarpctls.Enforced},
+			inboundCfg:  attrs{"address": ":0", "tls": attrs{"mode": "enforced"}},
+			wantInbound: &wantInbound{TLSMode: yarpctls.Enforced},
 		},
 		{
 			desc:        "inbound interpolation",
 			inboundCfg:  attrs{"address": "${HOST:}:${PORT}"},
-			env:         map[string]string{"HOST": "127.0.0.1", "PORT": "54568"},
-			wantInbound: &wantInbound{Address: "127.0.0.1:54568"},
+			env:         map[string]string{"HOST": "127.0.0.1", "PORT": "0"},
+			wantInbound: &wantInbound{Address: "127.0.0.1:"},
 		},
 		{
 			desc:       "bad inbound address",
@@ -254,9 +258,8 @@ func TestTransportSpec(t *testing.T) {
 				"clientMaxSendMsgSize":    "8192",
 				"clientMaxHeaderListSize": "16384",
 			},
-			inboundCfg: attrs{"address": ":54571"},
+			inboundCfg: attrs{"address": ":0"},
 			wantInbound: &wantInbound{
-				Address:                 ":54571",
 				ServerMaxRecvMsgSize:    1024,
 				ServerMaxSendMsgSize:    2048,
 				ServerMaxHeaderListSize: 32768,
@@ -271,16 +274,15 @@ func TestTransportSpec(t *testing.T) {
 			transportCfg: attrs{
 				"numStreamWorkers": "100",
 			},
-			inboundCfg: attrs{"address": ":54572"},
+			inboundCfg: attrs{"address": "localhost:0"},
 			wantInbound: &wantInbound{
-				Address:          ":54572",
 				NumStreamWorkers: 100,
 			},
 		},
 		{
 			desc: "TLS enabled on an inbound",
 			inboundCfg: attrs{
-				"address": "localhost:54569",
+				"address": "localhost:0",
 				"tls": attrs{
 					"enabled":  true,
 					"certFile": "testdata/cert",
@@ -288,14 +290,14 @@ func TestTransportSpec(t *testing.T) {
 				},
 			},
 			wantInbound: &wantInbound{
-				Address: "127.0.0.1:54569",
+				Address: "127.0.0.1:",
 				TLS:     true,
 			},
 		},
 		{
 			desc: "TLS enabled on an inbound with invalid config",
 			inboundCfg: attrs{
-				"address": "localhost:54713",
+				"address": "localhost:0",
 				"tls": attrs{
 					"enabled": true,
 				},
@@ -552,6 +554,362 @@ func TestTransportSpec(t *testing.T) {
 			},
 			wantErrors: []string{"outbound TLS enforced but outbound TLS config provider is nil"},
 		},
+		{
+			desc: "negative minConnections",
+			transportCfg: attrs{
+				"clientConnectionPool": attrs{
+					"minConnections": "-1",
+				},
+			},
+			outboundCfg: attrs{
+				"myservice": attrs{
+					TransportName: attrs{"address": "localhost:54580"},
+				},
+			},
+			wantErrors: []string{"clientConnectionPool.minConnections must be non-negative"},
+		},
+		{
+			desc: "negative maxConnections",
+			transportCfg: attrs{
+				"clientConnectionPool": attrs{
+					"maxConnections": "-1",
+				},
+			},
+			outboundCfg: attrs{
+				"myservice": attrs{
+					TransportName: attrs{"address": "localhost:54581"},
+				},
+			},
+			wantErrors: []string{"clientConnectionPool.maxConnections must be non-negative"},
+		},
+		{
+			desc: "maxConnections less than minConnections",
+			transportCfg: attrs{
+				"clientConnectionPool": attrs{
+					"minConnections": "5",
+					"maxConnections": "2",
+				},
+			},
+			outboundCfg: attrs{
+				"myservice": attrs{
+					TransportName: attrs{"address": "localhost:54582"},
+				},
+			},
+			wantErrors: []string{"clientConnectionPool.maxConnections (2) must be >= minConnections (5)"},
+		},
+		{
+			desc: "minConnections exceeds default maxConnections",
+			transportCfg: attrs{
+				"clientConnectionPool": attrs{
+					"minConnections": "60",
+				},
+			},
+			outboundCfg: attrs{
+				"myservice": attrs{
+					TransportName: attrs{"address": "localhost:54583"},
+				},
+			},
+			wantErrors: []string{"clientConnectionPool.maxConnections (50) must be >= minConnections (60)"},
+		},
+		{
+			desc: "scaleUpThreshold out of range",
+			transportCfg: attrs{
+				"clientConnectionPool": attrs{
+					"scaleUpThreshold": "1.5",
+				},
+			},
+			outboundCfg: attrs{
+				"myservice": attrs{
+					TransportName: attrs{"address": "localhost:54584"},
+				},
+			},
+			wantErrors: []string{"clientConnectionPool.scaleUpThreshold must be in [0, 1]"},
+		},
+		{
+			desc: "valid connection pool config",
+			transportCfg: attrs{
+				"clientConnectionPool": attrs{
+					"minConnections":         "2",
+					"maxConnections":         "8",
+					"scaleUpThreshold":       "0.7",
+					"maxConcurrentStreams":   "200",
+					"idleTimeout":            "10m",
+					"scaleDownGap":           "0.1",
+					"scalingMonitorInterval": "60s",
+				},
+			},
+			outboundCfg: attrs{
+				"myservice": attrs{
+					TransportName: attrs{"address": "localhost:54585"},
+				},
+			},
+			wantOutbounds: map[string]wantOutbound{
+				"myservice": {
+					Address: "localhost:54585",
+				},
+			},
+		},
+		{
+			desc: "negative scaleDownGap rejected",
+			transportCfg: attrs{
+				"clientConnectionPool": attrs{
+					"scaleDownGap": "-0.1",
+				},
+			},
+			outboundCfg: attrs{
+				"myservice": attrs{
+					TransportName: attrs{"address": "localhost:54586"},
+				},
+			},
+			wantErrors: []string{"clientConnectionPool.scaleDownGap must be in [0, 1)"},
+		},
+		{
+			desc: "scaleDownGap >= 1 rejected",
+			transportCfg: attrs{
+				"clientConnectionPool": attrs{
+					"scaleDownGap": "1.0",
+				},
+			},
+			outboundCfg: attrs{
+				"myservice": attrs{
+					TransportName: attrs{"address": "localhost:54587"},
+				},
+			},
+			wantErrors: []string{"clientConnectionPool.scaleDownGap must be in [0, 1)"},
+		},
+		{
+			desc: "scaleDownGap eliminates positive scale-down threshold",
+			transportCfg: attrs{
+				"clientConnectionPool": attrs{
+					"scaleUpThreshold": "0.8",
+					"scaleDownGap":     "0.85",
+				},
+			},
+			outboundCfg: attrs{
+				"myservice": attrs{
+					TransportName: attrs{"address": "localhost:54588"},
+				},
+			},
+			wantErrors: []string{"scaleUpThreshold"},
+		},
+		{
+			desc: "negative scalingMonitorInterval rejected",
+			transportCfg: attrs{
+				"clientConnectionPool": attrs{
+					"scalingMonitorInterval": "-30s",
+				},
+			},
+			outboundCfg: attrs{
+				"myservice": attrs{
+					TransportName: attrs{"address": "localhost:54589"},
+				},
+			},
+			wantErrors: []string{"clientConnectionPool.scalingMonitorInterval must be non-negative"},
+		},
+		{
+			desc: "scalingMonitorInterval below 30s is clamped with a warning (no error)",
+			transportCfg: attrs{
+				"clientConnectionPool": attrs{
+					"scalingMonitorInterval": "10s",
+				},
+			},
+			outboundCfg: attrs{
+				"myservice": attrs{
+					TransportName: attrs{"address": "localhost:54590"},
+				},
+			},
+			wantOutbounds: map[string]wantOutbound{
+				"myservice": {Address: "localhost:54590"},
+			},
+		},
+		{
+			desc: "YAML dynamicScalingEnabled:true overrides a programmatic false",
+			opts: []Option{WithDynamicConnectionScaling(false)},
+			transportCfg: attrs{
+				"clientConnectionPool": attrs{
+					"dynamicScalingEnabled": true,
+					"maxConnections":        "2",
+				},
+			},
+			outboundCfg: attrs{
+				"myservice": attrs{
+					TransportName: attrs{"address": "localhost:54591"},
+				},
+			},
+			wantOutbounds: map[string]wantOutbound{
+				"myservice": {Address: "localhost:54591", PoolDynamicScaling: boolPtr(true)},
+			},
+		},
+		{
+			desc: "YAML dynamicScalingEnabled:false overrides a programmatic true",
+			opts: []Option{WithDynamicConnectionScaling(true)},
+			transportCfg: attrs{
+				"clientConnectionPool": attrs{
+					"dynamicScalingEnabled": false,
+				},
+			},
+			outboundCfg: attrs{
+				"myservice": attrs{
+					TransportName: attrs{"address": "localhost:54592"},
+				},
+			},
+			wantOutbounds: map[string]wantOutbound{
+				"myservice": {Address: "localhost:54592", PoolDynamicScaling: boolPtr(false)},
+			},
+		},
+		{
+			desc: "YAML dynamicScalingEnabled unset leaves a programmatic false",
+			opts: []Option{WithDynamicConnectionScaling(false)},
+			outboundCfg: attrs{
+				"myservice": attrs{
+					TransportName: attrs{"address": "localhost:54593"},
+				},
+			},
+			wantOutbounds: map[string]wantOutbound{
+				"myservice": {Address: "localhost:54593", PoolDynamicScaling: boolPtr(false)},
+			},
+		},
+		{
+			desc: "outbound clientConnectionPool overrides transport-wide maxConnections",
+			transportCfg: attrs{
+				"clientConnectionPool": attrs{
+					"maxConnections": "5",
+				},
+			},
+			outboundCfg: attrs{
+				"myservice": attrs{
+					TransportName: attrs{
+						"address": "localhost:54594",
+						"clientConnectionPool": attrs{
+							"maxConnections": "9",
+						},
+					},
+				},
+			},
+			wantOutbounds: map[string]wantOutbound{
+				"myservice": {
+					Address:            "localhost:54594",
+					PoolMaxConnections: 9,
+				},
+			},
+		},
+		{
+			desc: "outbound clientConnectionPool unset inherits transport-wide pool",
+			transportCfg: attrs{
+				"clientConnectionPool": attrs{
+					"maxConnections": "5",
+				},
+			},
+			outboundCfg: attrs{
+				"myservice": attrs{
+					TransportName: attrs{"address": "localhost:54595"},
+				},
+			},
+			wantOutbounds: map[string]wantOutbound{
+				"myservice": {
+					Address:            "localhost:54595",
+					PoolMaxConnections: 5,
+				},
+			},
+		},
+		{
+			desc: "outbound clientConnectionPool empty object inherits transport",
+			transportCfg: attrs{
+				"clientConnectionPool": attrs{
+					"maxConnections": "5",
+				},
+			},
+			outboundCfg: attrs{
+				"myservice": attrs{
+					TransportName: attrs{
+						"address":              "localhost:54596",
+						"clientConnectionPool": attrs{},
+					},
+				},
+			},
+			wantOutbounds: map[string]wantOutbound{
+				"myservice": {
+					Address:            "localhost:54596",
+					PoolMaxConnections: 5,
+				},
+			},
+		},
+		{
+			desc: "outbound clientConnectionPool negative maxConnections",
+			outboundCfg: attrs{
+				"myservice": attrs{
+					TransportName: attrs{
+						"address": "localhost:54597",
+						"clientConnectionPool": attrs{
+							"maxConnections": "-1",
+						},
+					},
+				},
+			},
+			wantErrors: []string{"clientConnectionPool.maxConnections must be non-negative"},
+		},
+		{
+			desc: "outbound clientConnectionPool scaleUpThreshold out of range",
+			outboundCfg: attrs{
+				"myservice": attrs{
+					TransportName: attrs{
+						"address": "localhost:54598",
+						"clientConnectionPool": attrs{
+							"scaleUpThreshold": "1.5",
+						},
+					},
+				},
+			},
+			wantErrors: []string{"clientConnectionPool.scaleUpThreshold must be in [0, 1]"},
+		},
+		{
+			desc: "outbound clientConnectionPool min greater than max",
+			outboundCfg: attrs{
+				"myservice": attrs{
+					TransportName: attrs{
+						"address": "localhost:54599",
+						"clientConnectionPool": attrs{
+							"minConnections": "8",
+							"maxConnections": "2",
+						},
+					},
+				},
+			},
+			wantErrors: []string{"clientConnectionPool.maxConnections (2) must be >= minConnections (8)"},
+		},
+		{
+			desc: "outbound minConnections above merged transport max",
+			transportCfg: attrs{
+				"clientConnectionPool": attrs{
+					"maxConnections": "10",
+				},
+			},
+			outboundCfg: attrs{
+				"myservice": attrs{
+					TransportName: attrs{
+						"address": "localhost:54600",
+						"clientConnectionPool": attrs{
+							"minConnections": "40",
+						},
+					},
+				},
+			},
+			wantErrors: []string{"clientConnectionPool.maxConnections (10) must be >= minConnections (40)"},
+		},
+		{
+			desc: "outbound scaleDownGap collapses merged scale-up threshold",
+			outboundCfg: attrs{
+				"myservice": attrs{
+					TransportName: attrs{
+						"address": "localhost:54601",
+						"clientConnectionPool": attrs{
+							"scaleDownGap": "0.8",
+						},
+					},
+				},
+			},
+			wantErrors: []string{"scaleUpThreshold (0.70) minus scaleDownGap (0.80)"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -671,6 +1029,17 @@ func TestTransportSpec(t *testing.T) {
 					} else {
 						require.Nil(t, dialer.options.keepaliveParams, "unexpected keepalive paramters")
 					}
+					require.NotNil(t, dialer.connectionScope, "YAML outbounds get an isolated Dialer")
+					if wantOutbound.PoolMaxConnections > 0 {
+						gp, ok := peer.(*grpcPeer)
+						require.True(t, ok, "expected *grpcPeer, got %T", peer)
+						assert.Equal(t, wantOutbound.PoolMaxConnections, gp.startupPool.MaxConnections)
+					}
+					if wantOutbound.PoolDynamicScaling != nil {
+						gp, ok := peer.(*grpcPeer)
+						require.True(t, ok, "expected *grpcPeer, got %T", peer)
+						assert.Equal(t, *wantOutbound.PoolDynamicScaling, gp.startupPool.DynamicScalingEnabled)
+					}
 				}
 			}
 		})
@@ -718,14 +1087,206 @@ func TestContextDialerOptionUsage(t *testing.T) {
 	require.True(t, ok, "expected a gRPC peer")
 
 	for {
-		state := grpcPeer.clientConn.GetState()
+		state := grpcPeer.pool.LoadConns()[0].Conn.GetState()
 		if state == connectivity.Ready {
 			break
 		}
-		grpcPeer.clientConn.WaitForStateChange(ctx, state)
+		grpcPeer.pool.LoadConns()[0].Conn.WaitForStateChange(ctx, state)
 	}
-	require.Equal(t, connectivity.Ready, grpcPeer.clientConn.GetState(), "expected gRPC connection in Ready state")
+	require.Equal(t, connectivity.Ready, grpcPeer.pool.LoadConns()[0].Conn.GetState(), "expected gRPC connection in Ready state")
 	require.Equal(t, 1, dialContextInvoked, "counter should increment by one from dialer invocation")
+}
+
+// TestOutboundYAMLClientConnectionPoolMixed verifies that two gRPC outbounds
+// to the same address each get an isolated Dialer. The one with
+// clientConnectionPool overrides the transport; the other inherits it.
+func TestOutboundYAMLClientConnectionPoolMixed(t *testing.T) {
+	type attrs map[string]interface{}
+
+	configurator := yarpcconfig.New()
+	require.NoError(t, configurator.RegisterTransport(TransportSpec()))
+	cfg, err := configurator.LoadConfig("foo", attrs{
+		"transports": attrs{
+			TransportName: attrs{
+				"clientConnectionPool": attrs{
+					"maxConnections": "5",
+				},
+			},
+		},
+		"outbounds": attrs{
+			"tuned": attrs{
+				TransportName: attrs{
+					"address": "localhost:54600",
+					"clientConnectionPool": attrs{
+						"maxConnections": "9",
+					},
+				},
+			},
+			"shared": attrs{
+				TransportName: attrs{"address": "localhost:54600"},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	tuned, ok := cfg.Outbounds["tuned"].Unary.(*Outbound)
+	require.True(t, ok)
+	shared, ok := cfg.Outbounds["shared"].Unary.(*Outbound)
+	require.True(t, ok)
+
+	tunedSingle, ok := tuned.peerChooser.(*peer.Single)
+	require.True(t, ok)
+	sharedSingle, ok := shared.peerChooser.(*peer.Single)
+	require.True(t, ok)
+	require.NoError(t, tunedSingle.Start())
+	defer tunedSingle.Stop()
+	require.NoError(t, sharedSingle.Start())
+	defer sharedSingle.Stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	tunedPeer, _, err := tunedSingle.Choose(ctx, &transport.Request{})
+	require.NoError(t, err)
+	sharedPeer, _, err := sharedSingle.Choose(ctx, &transport.Request{})
+	require.NoError(t, err)
+
+	assert.NotSame(t, tunedPeer, sharedPeer)
+
+	tunedGP, ok := tunedPeer.(*grpcPeer)
+	require.True(t, ok)
+	sharedGP, ok := sharedPeer.(*grpcPeer)
+	require.True(t, ok)
+	assert.Equal(t, 9, tunedGP.startupPool.MaxConnections)
+	assert.Equal(t, 5, sharedGP.startupPool.MaxConnections)
+
+	tunedDialer, ok := tunedSingle.Transport().(*Dialer)
+	require.True(t, ok)
+	sharedDialer, ok := sharedSingle.Transport().(*Dialer)
+	require.True(t, ok)
+	require.NotNil(t, tunedDialer.connectionScope)
+	require.NotNil(t, sharedDialer.connectionScope)
+	assert.NotSame(t, tunedDialer.connectionScope, sharedDialer.connectionScope)
+}
+
+func TestWithOutboundLiveConnectionPoolProvider_YAMLOutbounds(t *testing.T) {
+	type attrs map[string]interface{}
+
+	type factoryCall struct {
+		outbound string
+		yamlNil  bool
+		max      int
+	}
+	var calls []factoryCall
+	factory := func(outbound string, yaml *ClientConnectionPoolConfig) LiveConnectionPoolProvider {
+		c := factoryCall{outbound: outbound, yamlNil: yaml == nil}
+		if yaml != nil {
+			c.max = yaml.MaxConnections
+		}
+		calls = append(calls, c)
+		if outbound == "tuned" {
+			return staticPoolProvider(ClientConnectionPoolConfig{MaxConnections: 11})
+		}
+		return nil
+	}
+
+	configurator := yarpcconfig.New()
+	require.NoError(t, configurator.RegisterTransport(TransportSpec(
+		WithOutboundLiveConnectionPoolProvider(factory),
+		WithGlobalLiveConnectionPoolProvider(staticPoolProvider(ClientConnectionPoolConfig{MaxConnections: 7})),
+	)))
+	cfg, err := configurator.LoadConfig("foo", attrs{
+		"transports": attrs{
+			TransportName: attrs{
+				"clientConnectionPool": attrs{
+					"maxConnections": "5",
+				},
+			},
+		},
+		"outbounds": attrs{
+			"tuned": attrs{
+				TransportName: attrs{
+					"address": "localhost:54600",
+					"clientConnectionPool": attrs{
+						"maxConnections": "9",
+					},
+				},
+			},
+			"shared": attrs{
+				TransportName: attrs{"address": "localhost:54600"},
+			},
+		},
+	})
+	require.NoError(t, err)
+	// Unary and stream each call buildOutbound, so the factory runs twice per
+	// outbound name.
+	require.GreaterOrEqual(t, len(calls), 2)
+	byName := map[string]factoryCall{}
+	for _, c := range calls {
+		byName[c.outbound] = c
+	}
+	require.Contains(t, byName, "tuned")
+	require.Contains(t, byName, "shared")
+	assert.False(t, byName["tuned"].yamlNil)
+	assert.Equal(t, 9, byName["tuned"].max)
+	assert.True(t, byName["shared"].yamlNil)
+
+	tuned, ok := cfg.Outbounds["tuned"].Unary.(*Outbound)
+	require.True(t, ok)
+	shared, ok := cfg.Outbounds["shared"].Unary.(*Outbound)
+	require.True(t, ok)
+
+	tunedSingle, ok := tuned.peerChooser.(*peer.Single)
+	require.True(t, ok)
+	sharedSingle, ok := shared.peerChooser.(*peer.Single)
+	require.True(t, ok)
+	require.NoError(t, tunedSingle.Start())
+	defer tunedSingle.Stop()
+	require.NoError(t, sharedSingle.Start())
+	defer sharedSingle.Stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	tunedPeer, _, err := tunedSingle.Choose(ctx, &transport.Request{})
+	require.NoError(t, err)
+	sharedPeer, _, err := sharedSingle.Choose(ctx, &transport.Request{})
+	require.NoError(t, err)
+
+	tunedGP, ok := tunedPeer.(*grpcPeer)
+	require.True(t, ok)
+	sharedGP, ok := sharedPeer.(*grpcPeer)
+	require.True(t, ok)
+	assert.Equal(t, 11, tunedGP.livePoolCfg().MaxConnections, "outbound provider replaces global")
+	assert.Equal(t, 7, sharedGP.livePoolCfg().MaxConnections, "nil return keeps global")
+}
+
+func TestWithOutboundLiveConnectionPoolProvider_UsesOutboundKey(t *testing.T) {
+	type attrs map[string]interface{}
+
+	var got []string
+	factory := func(outbound string, _ *ClientConnectionPoolConfig) LiveConnectionPoolProvider {
+		got = append(got, outbound)
+		return nil
+	}
+
+	configurator := yarpcconfig.New()
+	require.NoError(t, configurator.RegisterTransport(TransportSpec(
+		WithOutboundLiveConnectionPoolProvider(factory),
+	)))
+	_, err := configurator.LoadConfig("foo", attrs{
+		"outbounds": attrs{
+			"eats-store": attrs{
+				"service":     "real-backend",
+				TransportName: attrs{"address": "localhost:54600"},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, got)
+	for _, name := range got {
+		assert.Equal(t, "eats-store", name, "factory gets the outbounds map key, not dest")
+	}
 }
 
 func mapResolver(m map[string]string) func(string) (string, bool) {
@@ -746,3 +1307,5 @@ type testTransport struct{}
 func (testTransport) Start() error    { return nil }
 func (testTransport) Stop() error     { return nil }
 func (testTransport) IsRunning() bool { return false }
+
+func boolPtr(v bool) *bool { return &v }
