@@ -68,10 +68,13 @@ type TrackedConn struct {
 	injectAt    int    // offset in p where the GOAWAY is injected, or -1
 	injecting   []byte // what is left to read of the injected GOAWAY
 	held        []byte // what was read after the injection boundary, to read after the injected GOAWAY
+	heldErr     error  // read error accompanying an injection boundary, returned once held drains
 
-	lmu     sync.Mutex // serializes the end of tracking with Close; protects untrack, idle.timer, and idle.deadline
-	untrack func()
-	tracked atomic.Bool
+	lmu            sync.Mutex // serializes the end of tracking with Close; protects untrack, idle.enabled/timer/deadline, and firstFlushWait
+	untrack        func()
+	tracked        atomic.Bool
+	firstFlushed   atomic.Bool   // the first GOAWAY + PING was written to conn
+	firstFlushWait chan struct{} // lazily allocated if closeIdle waits for a queued first GOAWAY to flush
 
 	idMu         sync.Mutex // protects lastStreamID
 	lastStreamID uint32     // highest stream ID the client opened
@@ -92,8 +95,11 @@ type TrackedConn struct {
 	wscan            frameScanner
 	wbuf             [goAwayFrameLen]byte // buffered partial header (< 9B) or partial server GOAWAY (< 17B)
 	wn               int                  // valid bytes in wbuf
+	wsent            int                  // bytes of wbuf[:wn] already written to conn (0 <= wsent <= wn)
 	wgoAway          bool                 // wbuf holds at least the 9-byte header of a server GOAWAY (length >= 8)
+	wgoAwayReady     bool                 // server GOAWAY in wbuf has already committed goAway/sentLastStreamID state
 	wdrop            int                  // remaining payload bytes of a dropped server GOAWAY to discard
+	wpartialPending  bool                 // pending holds the unwritten tail of a partially written pending frame
 	prefaceSent      bool                 // the server started its connection preface
 	goAway           goAwayState
 	pending          []byte // frames to write at the next frame boundary
@@ -234,6 +240,7 @@ func (tc *TrackedConn) Read(b []byte) (n int, err error) {
 		if tc.injectAt >= 0 {
 			end := n - len(p) + tc.injectAt
 			tc.injectAt = -1
+			tc.heldErr = err
 			if end == 0 {
 				tc.held = append([]byte(nil), b[:n]...)
 				k := tc.startInjecting(b)
@@ -261,7 +268,14 @@ func (tc *TrackedConn) Write(b []byte) (n int, err error) {
 	tc.wmu.Lock()
 	defer tc.wmu.Unlock()
 
+	if tc.wpartialPending {
+		if err := tc.flushLocked(); err != nil {
+			return 0, err
+		}
+	}
+
 	passthru := 0
+	savedSkip, savedInHeaderBlock, savedPrefaceSent := tc.wscan.skip, tc.wscan.inHeaderBlock, tc.prefaceSent
 	for off := 0; off < len(b); {
 		if tc.wscan.skip > 0 {
 			k := min(tc.wscan.skip, len(b)-off)
@@ -271,6 +285,7 @@ func (tc *TrackedConn) Write(b []byte) (n int, err error) {
 				tc.wdrop -= k
 				n += k
 				passthru = off
+				savedSkip, savedInHeaderBlock, savedPrefaceSent = tc.wscan.skip, tc.wscan.inHeaderBlock, tc.prefaceSent
 			}
 			continue
 		}
@@ -289,13 +304,13 @@ func (tc *TrackedConn) Write(b []byte) (n int, err error) {
 			if werr != nil {
 				return n, werr
 			}
+			savedSkip, savedInHeaderBlock, savedPrefaceSent = tc.wscan.skip, tc.wscan.inHeaderBlock, tc.prefaceSent
 			continue
 		}
 		if tc.wn > 0 {
 			prev := tc.wn
 			k := copy(tc.wbuf[tc.wn:frameHeaderLen], b[off:])
 			tc.wn += k
-			tc.wscan.n = tc.wn
 			off += k
 			passthru = off
 			if tc.wn < frameHeaderLen {
@@ -304,51 +319,62 @@ func (tc *TrackedConn) Write(b []byte) (n int, err error) {
 			}
 			length := int(tc.wbuf[0])<<16 | int(tc.wbuf[1])<<8 | int(tc.wbuf[2])
 			typ := xhttp2.FrameType(tc.wbuf[3])
-			tc.wscan.n = 0
-			tc.wscan.updateHeaderBlock(typ, xhttp2.Flags(tc.wbuf[4]))
-			tc.prefaceSent = true
 			if typ == xhttp2.FrameGoAway && length >= 8 {
 				tc.wgoAway = true
 				n += k
 				continue
 			}
-			m, werr := tc.conn.Write(tc.wbuf[:frameHeaderLen])
-			tc.wn = 0
-			if werr != nil {
-				n += max(0, m-prev)
+			m, werr := tc.conn.Write(tc.wbuf[tc.wsent:frameHeaderLen])
+			sent := tc.wsent + m
+			if sent < frameHeaderLen {
+				if sent < prev {
+					tc.wn = prev
+					tc.wsent = sent
+					return n, werr
+				}
+				tc.wn = sent
+				tc.wsent = sent
+				n += sent - prev
 				return n, werr
 			}
-			n += k
+			tc.wn = 0
+			tc.wsent = 0
+			tc.wscan.updateHeaderBlock(typ, xhttp2.Flags(tc.wbuf[4]))
+			tc.prefaceSent = true
 			tc.wscan.skip = length
+			n += k
+			if werr != nil {
+				return n, werr
+			}
+			savedSkip, savedInHeaderBlock, savedPrefaceSent = tc.wscan.skip, tc.wscan.inHeaderBlock, tc.prefaceSent
 			continue
 		}
 
 		if len(b)-off < frameHeaderLen {
 			if off > passthru {
-				m, werr := tc.conn.Write(b[passthru:off])
+				m, werr := tc.writePassthruLocked(b[passthru:off], savedSkip, savedInHeaderBlock, savedPrefaceSent)
 				n += m
 				if werr != nil {
 					return n, werr
 				}
 			}
 			tc.wn = copy(tc.wbuf[:], b[off:])
-			tc.wscan.n = tc.wn
 			n += tc.wn
 			return n, nil
 		}
 		hdr := b[off : off+frameHeaderLen]
 		length := int(hdr[0])<<16 | int(hdr[1])<<8 | int(hdr[2])
 		typ := xhttp2.FrameType(hdr[3])
-		tc.wscan.updateHeaderBlock(typ, xhttp2.Flags(hdr[4]))
-		tc.prefaceSent = true
 		if typ != xhttp2.FrameGoAway || length < 8 {
+			tc.wscan.updateHeaderBlock(typ, xhttp2.Flags(hdr[4]))
+			tc.prefaceSent = true
 			off += frameHeaderLen
 			tc.wscan.skip = length
 			continue
 		}
 
 		if off > passthru {
-			m, werr := tc.conn.Write(b[passthru:off])
+			m, werr := tc.writePassthruLocked(b[passthru:off], savedSkip, savedInHeaderBlock, savedPrefaceSent)
 			n += m
 			if werr != nil {
 				return n, werr
@@ -369,10 +395,11 @@ func (tc *TrackedConn) Write(b []byte) (n int, err error) {
 		if werr != nil {
 			return n, werr
 		}
+		savedSkip, savedInHeaderBlock, savedPrefaceSent = tc.wscan.skip, tc.wscan.inHeaderBlock, tc.prefaceSent
 	}
 
 	if passthru < len(b) {
-		m, werr := tc.conn.Write(b[passthru:])
+		m, werr := tc.writePassthruLocked(b[passthru:], savedSkip, savedInHeaderBlock, savedPrefaceSent)
 		n += m
 		if werr != nil {
 			return n, werr

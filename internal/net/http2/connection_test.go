@@ -1151,11 +1151,34 @@ func TestTrackedConnWrite(t *testing.T) {
 			tc.wmu.Unlock()
 			assert.False(t, atBoundary, "must not report frame boundary while pending GOAWAY is partially written")
 
-			// Subsequent Write must finish flushing the remaining tail of firstGoAway before writing data.
+			// A failed retry of the partial pending flush must keep the remaining tail intact.
+			conn.setLimit(0, os.ErrDeadlineExceeded)
 			n, err := tc.Write(data)
+			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+			assert.Zero(t, n)
+
+			// Subsequent Write must finish flushing the remaining tail of firstGoAway before writing data.
+			n, err = tc.Write(data)
 			require.NoError(t, err)
 			assert.Equal(t, len(data), n)
 			assert.Equal(t, cat(firstGoAway(), data), conn.written.Bytes())
+		})
+
+		t.Run("split non-GOAWAY header returns full count with error", func(t *testing.T) {
+			conn := &shortWriteConn{}
+			tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+			tc.tracked.Store(true)
+			tc.prefaceSent = true
+
+			n, err := tc.Write(data[:4])
+			require.NoError(t, err)
+			require.Equal(t, 4, n)
+
+			conn.setLimit(frameHeaderLen, errWrite)
+			n, err = tc.Write(data[4:])
+			require.ErrorIs(t, err, errWrite)
+			assert.Equal(t, frameHeaderLen-4, n)
+			assert.Equal(t, data[:frameHeaderLen], conn.written.Bytes())
 		})
 	})
 }
@@ -1183,7 +1206,7 @@ func (c *shortWriteConn) setLimitAtWrite(writeNum, limit int, err error) {
 
 func (c *shortWriteConn) Write(b []byte) (int, error) {
 	c.writes++
-	if c.limitOnWrite == c.writes && c.limit < len(b) {
+	if c.limitOnWrite == c.writes && c.limit <= len(b) {
 		n, _ := c.written.Write(b[:c.limit])
 		return n, c.limitErr
 	}

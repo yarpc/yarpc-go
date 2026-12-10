@@ -59,9 +59,12 @@ func newIdlePipe(t *testing.T, idleTimeout time.Duration, frames ...[]byte) *h2P
 	}, append([][]byte{settingsFrame()}, frames...)...)
 }
 
-// startCloseIdle starts closing tc once idle, as its idle timer does, and
-// returns a channel closed once closeIdle returned.
+// startCloseIdle simulates tc's idle timer firing once the idle timeout
+// elapsed, and returns a channel closed once closeIdle returned.
 func startCloseIdle(tc *TrackedConn) <-chan struct{} {
+	tc.lmu.Lock()
+	tc.idle.deadline = time.Now().Add(-time.Second)
+	tc.lmu.Unlock()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -164,7 +167,7 @@ func TestTrackedConnIdleClose(t *testing.T) {
 
 		p.tc.idle.closing.Store(true)
 		p.tc.ConnState(http.StateIdle)
-		assert.False(t, p.tc.idle.timer.Stop(), "must not restart the idle timeout once closing")
+		assert.Nil(t, p.tc.idle.timer, "must not start the idle timeout once closing")
 	})
 
 	t.Run("active as the timeout fires", func(t *testing.T) {
@@ -810,8 +813,10 @@ func TestTrackedConnIdleClose(t *testing.T) {
 		p := newIdlePipe(t, noIdleTimeout, headersFrame(1))
 		require.NoError(t, p.client.Close())
 
-		p.tc.closeIdle()
+		done := startCloseIdle(p.tc)
+		awaitDone(t, done, "must return immediately when first GOAWAY fails")
 		assert.True(t, p.tc.idle.closing.Load())
+		assert.True(t, p.tc.isClosed(), "must close connection when first GOAWAY fails")
 		assert.Equal(t, injectNone, p.tc.idle.inject.Load(), "must not wait for the PING ACK")
 	})
 
@@ -855,6 +860,7 @@ func TestTrackedConnIdleClose(t *testing.T) {
 		t.Parallel()
 		p := newIdlePipe(t, noIdleTimeout, headersFrame(1))
 
+		goIdle(p.tc)
 		require.NoError(t, p.tc.Close())
 		p.tc.ConnState(http.StateIdle)
 		assert.False(t, p.tc.idle.timer.Stop(), "must not restart the idle timeout once closed")
@@ -934,7 +940,8 @@ func TestTrackedConnIdleClose(t *testing.T) {
 		assert.False(t, tc.ClosesOnceIdle())
 		goIdle(tc)
 		assert.Nil(t, tc.idle.timer, "must not time untracked connections")
-		n, ok := tc.readInjected(make([]byte, 1))
+		n, ok, err := tc.readInjected(make([]byte, 1))
+		assert.NoError(t, err)
 		assert.False(t, ok)
 		assert.Zero(t, n)
 	})

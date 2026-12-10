@@ -236,6 +236,64 @@ func (tc *TrackedConn) boundaryRead(off int) bool {
 	return false
 }
 
+// writePassthruLocked writes p (already scanned by Write's fast loop) to
+// tc.conn. On a short write error, it rewinds the write scanner to the saved
+// pre-span state and advances it over only the bytes actually written so
+// frame boundaries remain exact for retries and Close-time GOAWAYs.
+// Note: only thread-safe if tc.wmu is held.
+func (tc *TrackedConn) writePassthruLocked(
+	p []byte,
+	savedSkip int,
+	savedInHeaderBlock bool,
+	savedPrefaceSent bool,
+) (int, error) {
+	m, err := tc.conn.Write(p)
+	if err == nil {
+		return m, nil
+	}
+	if m < len(p) {
+		tc.rewindWriteScannerLocked(p[:m], savedSkip, savedInHeaderBlock, savedPrefaceSent)
+	}
+	return m, err
+}
+
+// rewindWriteScannerLocked resets Write's frame scanner to a saved pre-span
+// state and advances it over written, capturing any trailing partial header
+// in tc.wbuf with tc.wsent == tc.wn.
+// Note: only thread-safe if tc.wmu is held.
+func (tc *TrackedConn) rewindWriteScannerLocked(
+	written []byte,
+	savedSkip int,
+	savedInHeaderBlock bool,
+	savedPrefaceSent bool,
+) {
+	tc.wscan.skip = savedSkip
+	tc.wscan.inHeaderBlock = savedInHeaderBlock
+	tc.prefaceSent = savedPrefaceSent
+	tc.wn = 0
+	tc.wsent = 0
+	for off := 0; off < len(written); {
+		if tc.wscan.skip > 0 {
+			k := min(tc.wscan.skip, len(written)-off)
+			tc.wscan.skip -= k
+			off += k
+			continue
+		}
+		if len(written)-off < frameHeaderLen {
+			tc.wn = copy(tc.wbuf[:], written[off:])
+			tc.wsent = tc.wn
+			return
+		}
+		hdr := written[off : off+frameHeaderLen]
+		length := int(hdr[0])<<16 | int(hdr[1])<<8 | int(hdr[2])
+		typ := xhttp2.FrameType(hdr[3])
+		tc.wscan.updateHeaderBlock(typ, xhttp2.Flags(hdr[4]))
+		tc.prefaceSent = true
+		off += frameHeaderLen
+		tc.wscan.skip = length
+	}
+}
+
 // finishServerGoAwayLocked reconciles a server GOAWAY frame whose first
 // goAwayFrameLen bytes are buffered in tc.wbuf, writes or drops it, and
 // returns the bytes from the current Write call accounted for (at most
@@ -252,44 +310,70 @@ func (tc *TrackedConn) boundaryRead(off int) bool {
 // PING ahead of it.
 // Note: only thread-safe if tc.wmu is held.
 func (tc *TrackedConn) finishServerGoAwayLocked(prev int) (int, error) {
-	tc.wn = 0
-	tc.wgoAway = false
-
 	length := int(tc.wbuf[0])<<16 | int(tc.wbuf[1])<<8 | int(tc.wbuf[2])
 	serverLast := binary.BigEndian.Uint32(tc.wbuf[frameHeaderLen:]) & maxStreamID
 	errCode := xhttp2.ErrCode(binary.BigEndian.Uint32(tc.wbuf[frameHeaderLen+4:]))
 	debugLen := length - 8
-	tc.wscan.skip = debugLen
 	curBytes := goAwayFrameLen - prev
 
-	if tc.goAway < goAwaySecond {
-		tc.pending = append(tc.pending, tc.goAwayFramesLocked(goAwayFirst)...)
-		tc.goAway = goAwaySecond
-		tc.sentLastStreamID = serverLast
-	} else if tc.pendingSecond {
-		tc.pending = tc.pending[:len(tc.pending)-goAwayFrameLen]
-		tc.pendingSecond = false
-		tc.sentLastStreamID = serverLast
-	} else if errCode == xhttp2.ErrCodeNo {
-		if serverLast >= tc.sentLastStreamID {
+	if !tc.wgoAwayReady {
+		if tc.pendingSecond {
+			tc.pending = tc.pending[:len(tc.pending)-goAwayFrameLen]
+			tc.pendingSecond = false
+			tc.goAway = goAwayFirst
+		}
+		if tc.goAway < goAwaySecond {
+			tc.pending = append(tc.pending, tc.goAwayFramesLocked(goAwayFirst)...)
+			if err := tc.flushLocked(); err != nil {
+				tc.wn = prev
+				tc.wgoAway = prev > 0
+				return 0, err
+			}
+		} else if errCode == xhttp2.ErrCodeNo && serverLast >= tc.sentLastStreamID {
+			tc.wn = 0
+			tc.wsent = 0
+			tc.wgoAway = false
+			tc.prefaceSent = true
+			tc.wscan.skip = debugLen
 			tc.wdrop = debugLen
 			return curBytes, nil
+		} else if errCode != xhttp2.ErrCodeNo && serverLast > tc.sentLastStreamID {
+			binary.BigEndian.PutUint32(tc.wbuf[frameHeaderLen:], tc.sentLastStreamID)
 		}
-		tc.sentLastStreamID = serverLast
-	} else if serverLast > tc.sentLastStreamID {
+	} else if errCode != xhttp2.ErrCodeNo && serverLast > tc.sentLastStreamID {
 		binary.BigEndian.PutUint32(tc.wbuf[frameHeaderLen:], tc.sentLastStreamID)
-	} else {
-		tc.sentLastStreamID = serverLast
 	}
 
-	if err := tc.flushLocked(); err != nil {
-		return 0, err
+	m, err := tc.conn.Write(tc.wbuf[tc.wsent:goAwayFrameLen])
+	sent := tc.wsent + m
+	if sent > 0 && !tc.wgoAwayReady {
+		if tc.goAway < goAwaySecond {
+			tc.goAway = goAwaySecond
+			tc.sentLastStreamID = serverLast
+		} else if serverLast < tc.sentLastStreamID {
+			tc.sentLastStreamID = serverLast
+		}
+		tc.wgoAwayReady = true
 	}
-	m, err := tc.conn.Write(tc.wbuf[:goAwayFrameLen])
-	if err != nil {
-		return max(0, m-prev), err
+	if sent < goAwayFrameLen {
+		if sent < prev {
+			tc.wn = prev
+			tc.wsent = sent
+			tc.wgoAway = true
+			return 0, err
+		}
+		tc.wn = sent
+		tc.wsent = sent
+		tc.wgoAway = sent > 0
+		return sent - prev, err
 	}
-	return curBytes, nil
+	tc.wn = 0
+	tc.wsent = 0
+	tc.wgoAway = false
+	tc.wgoAwayReady = false
+	tc.prefaceSent = true
+	tc.wscan.skip = debugLen
+	return curBytes, err
 }
 
 // drain runs the first phase of the two-phase graceful shutdown of
@@ -363,19 +447,19 @@ func (tc *TrackedConn) goAwayFramesLocked(target goAwayState) []byte {
 }
 
 // atBoundaryLocked reports whether frames can be written now: between two
-// frames outside a header block, with no partial header or GOAWAY buffered,
-// once the server started its connection preface, as its SETTINGS frame MUST
-// come first (RFC 9113 §3.4).
+// frames outside a header block, with no partial header, GOAWAY, or pending
+// frame buffered, once the server started its connection preface, as its
+// SETTINGS frame MUST come first (RFC 9113 §3.4).
 // Note: only thread-safe if tc.wmu is held.
 func (tc *TrackedConn) atBoundaryLocked() bool {
-	return tc.prefaceSent && tc.wn == 0 && tc.wscan.atBoundary()
+	return tc.prefaceSent && tc.wn == 0 && !tc.wpartialPending && tc.wscan.atBoundary()
 }
 
-// writeLocked writes frames now if between two frames, or at the next frame
-// boundary otherwise.
+// writeLocked writes frames now if between two frames (or continuing a
+// partially written pending frame), or at the next frame boundary otherwise.
 func (tc *TrackedConn) writeLocked(frames []byte) error {
 	tc.pending = append(tc.pending, frames...)
-	if !tc.atBoundaryLocked() {
+	if !tc.atBoundaryLocked() && !tc.wpartialPending {
 		return nil
 	}
 	return tc.flushLocked()
@@ -387,8 +471,57 @@ func (tc *TrackedConn) flushLocked() error {
 	if len(tc.pending) == 0 {
 		return nil
 	}
-	_, err := tc.conn.Write(tc.pending)
-	tc.pending = nil
-	tc.pendingSecond = false
+	m, err := tc.conn.Write(tc.pending)
+	if m >= len(tc.pending) {
+		tc.pending = nil
+		tc.pendingSecond = false
+		tc.wpartialPending = false
+		if err == nil && tc.goAway >= goAwayFirst {
+			tc.markFirstFlushed()
+		}
+		return err
+	}
+	if m > 0 {
+		tc.pending = tc.pending[m:]
+		tc.pendingSecond = false
+		tc.wpartialPending = true
+	} else if !tc.wpartialPending {
+		tc.pending = nil
+		tc.pendingSecond = false
+	}
 	return err
+}
+
+// markFirstFlushed records that the first GOAWAY + PING has been written to
+// the underlying connection and wakes any closeIdle waiting on it.
+func (tc *TrackedConn) markFirstFlushed() {
+	if tc.firstFlushed.Swap(true) {
+		return
+	}
+	tc.lmu.Lock()
+	if tc.firstFlushWait != nil {
+		close(tc.firstFlushWait)
+		tc.firstFlushWait = nil
+	}
+	tc.lmu.Unlock()
+}
+
+// awaitFirstGoAwayFlushed waits until the first GOAWAY + PING has been
+// flushed to the underlying connection or tc has closed.
+func (tc *TrackedConn) awaitFirstGoAwayFlushed() {
+	tc.lmu.Lock()
+	if tc.firstFlushed.Load() {
+		tc.lmu.Unlock()
+		return
+	}
+	ch := tc.firstFlushWait
+	if ch == nil {
+		ch = make(chan struct{})
+		tc.firstFlushWait = ch
+	}
+	tc.lmu.Unlock()
+	select {
+	case <-ch:
+	case <-tc.closed:
+	}
 }
