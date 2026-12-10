@@ -23,9 +23,11 @@ package http2
 import (
 	"bytes"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -275,6 +277,154 @@ func TestTrackedConnIdleClose(t *testing.T) {
 		awaitDone(t, done, "must be done once closed")
 	})
 
+	t.Run("client stalls mid-HEADERS payload", func(t *testing.T) {
+		t.Parallel()
+		p := newIdlePipe(t, noIdleTimeout, headersFrame(1))
+
+		done := startCloseIdle(p.tc)
+		assert.Equal(t, uint32(maxStreamID), p.readGoAway(t))
+		p.readPing(t)
+
+		// Send the full 9-byte header plus partial payload of stream 3's
+		// HEADERS frame, then stall without completing the payload.
+		h3 := rawFrame(xhttp2.FrameHeaders, xhttp2.FlagHeadersEndHeaders, 3, bytes.Repeat([]byte{0x82}, 20))
+		p.send(t, h3[:frameHeaderLen+4])
+		p.awaitServed(t, settingsFrame(), headersFrame(1), h3[:frameHeaderLen+4])
+
+		assert.Equal(t, uint32(1), p.readGoAway(t),
+			"must not report stream 3 when its HEADERS payload never completed")
+		p.readEOF(t)
+		awaitDone(t, done, "must be done once closed")
+	})
+
+	t.Run("client sends HEADERS without END_HEADERS then stalls", func(t *testing.T) {
+		t.Parallel()
+		p := newIdlePipe(t, noIdleTimeout)
+
+		done := startCloseIdle(p.tc)
+		assert.Equal(t, uint32(maxStreamID), p.readGoAway(t))
+		p.readPing(t)
+
+		h1 := rawFrame(xhttp2.FrameHeaders, 0, 1, []byte{0x82})
+		p.send(t, h1)
+		p.awaitServed(t, settingsFrame(), h1)
+
+		assert.Equal(t, uint32(0), p.readGoAway(t),
+			"must not report stream 1 when END_HEADERS never arrived")
+		p.readEOF(t)
+		awaitDone(t, done, "must be done once closed")
+	})
+
+	t.Run("client stalls mid-DATA with stream open bounds wait", func(t *testing.T) {
+		t.Parallel()
+		p := newIdlePipe(t, noIdleTimeout, headersFrame(1))
+
+		done := startCloseIdle(p.tc)
+		assert.Equal(t, uint32(maxStreamID), p.readGoAway(t))
+		p.readPing(t)
+
+		// Open stream 3 and stall in the middle of a DATA frame without ACKing
+		// the PING. Even while active, closeIdle must eventually bound the wait,
+		// write the second GOAWAY, and close the connection.
+		partialData := rawFrame(xhttp2.FrameData, 0, 3, make([]byte, 100))[:frameHeaderLen+5]
+		p.send(t, bytes.Join([][]byte{headersFrame(3), partialData}, nil))
+		p.awaitServed(t, settingsFrame(), headersFrame(1), headersFrame(3), partialData)
+		p.tc.ConnState(http.StateActive)
+
+		require.NoError(t, p.client.SetReadDeadline(time.Now().Add(7*time.Second)))
+		assert.Equal(t, uint32(3), p.readGoAway(t),
+			"must eventually send the second GOAWAY even when active and stalled mid-DATA")
+		p.readEOF(t)
+		awaitDone(t, done, "must be done once closed")
+	})
+
+	t.Run("PING ACK late before client SETTINGS", func(t *testing.T) {
+		t.Parallel()
+		// Start with only the client preface (no SETTINGS frame yet).
+		p := newH2PipeWith(t, func(tc *TrackedConn) {
+			tc.idleTimeout = noIdleTimeout
+		})
+
+		done := startCloseIdle(p.tc)
+		assert.Equal(t, uint32(maxStreamID), p.readGoAway(t))
+		p.readPing(t)
+		awaitWoken(t, p.tc)
+
+		// Must not inject clientGoAway before the client's first SETTINGS frame.
+		assert.Equal(t, []byte(xhttp2.ClientPreface), p.served.Bytes(),
+			"must not inject GOAWAY ahead of client SETTINGS")
+		assert.False(t, isClosed(p.tc.idle.injected))
+
+		p.send(t, settingsFrame())
+		p.awaitServed(t, settingsFrame(), clientGoAway)
+		awaitDone(t, done, "must be done once GOAWAY is injected after SETTINGS")
+	})
+
+	t.Run("preface only without SETTINGS", func(t *testing.T) {
+		t.Parallel()
+		p := newH2PipeWith(t, func(tc *TrackedConn) {
+			tc.idleTimeout = noIdleTimeout
+		})
+
+		done := startCloseIdle(p.tc)
+		assert.Equal(t, uint32(maxStreamID), p.readGoAway(t))
+		p.readPing(t)
+
+		assert.Equal(t, uint32(0), p.readGoAway(t), "must fall back to second GOAWAY(0)")
+		assert.Equal(t, []byte(xhttp2.ClientPreface), p.served.Bytes(),
+			"must never inject GOAWAY ahead of client SETTINGS")
+		p.readEOF(t)
+		awaitDone(t, done, "must be done once closed")
+	})
+
+	t.Run("re-wakes reader while active in middle of frame", func(t *testing.T) {
+		t.Parallel()
+		server, client := net.Pipe()
+		var wakes atomic.Int32
+		wrapped := &wakeCountingConn{Conn: server, wakes: &wakes}
+		p := &h2Pipe{helper: &recordingHelper{}, client: client, fr: xhttp2.NewFramer(nil, client)}
+		p.tc = newTrackedConn(wrapped, p.helper.TrackConnection).(*TrackedConn)
+		p.tc.idleTimeout = noIdleTimeout
+
+		readDone := make(chan struct{})
+		go func() {
+			defer close(readDone)
+			_, _ = io.Copy(&p.served, p.tc)
+		}()
+		t.Cleanup(func() {
+			_ = client.Close()
+			_ = p.tc.Close()
+			<-readDone
+		})
+
+		p.send(t, []byte(xhttp2.ClientPreface), settingsFrame(), headersFrame(1))
+		require.Eventually(t, p.tc.tracked.Load, time.Second, time.Millisecond, "must track")
+		go func() { _, _ = p.tc.Write(settingsFrame()) }()
+		f, err := p.fr.ReadFrame()
+		require.NoError(t, err)
+		require.IsType(t, &xhttp2.SettingsFrame{}, f)
+
+		done := startCloseIdle(p.tc)
+		assert.Equal(t, uint32(maxStreamID), p.readGoAway(t))
+		p.readPing(t)
+
+		h5 := headersFrame(5)
+		p.send(t, bytes.Join([][]byte{headersFrame(3), h5[:4]}, nil))
+		p.awaitServed(t, settingsFrame(), headersFrame(1), headersFrame(3), h5[:4])
+		p.tc.ConnState(http.StateActive)
+
+		// First wake happens after pingAckTimeout; the active fallback loop
+		// re-wakes the reader on the next tick.
+		require.Eventually(t, func() bool {
+			return wakes.Load() >= 2 && !p.tc.waking.Load()
+		}, waitFor, 10*time.Millisecond, "must re-wake the reader while active mid-frame")
+
+		// Completing the frame reaches a boundary so the reader injects GOAWAY.
+		p.send(t, h5[4:])
+		p.awaitServed(t, settingsFrame(), headersFrame(1), headersFrame(3), h5, clientGoAway)
+		awaitDone(t, done, "must be done once GOAWAY is injected")
+	})
+
 	t.Run("first GOAWAY fails", func(t *testing.T) {
 		t.Parallel()
 		p := newIdlePipe(t, noIdleTimeout, headersFrame(1))
@@ -411,30 +561,103 @@ func TestTrackedConnIdleClose(t *testing.T) {
 func TestTrackedConnIdleCloseShortReads(t *testing.T) {
 	// The HTTP/2 server may read the injected GOAWAY and what follows it in
 	// pieces.
-	pingAck := rawFrame(xhttp2.FramePing, xhttp2.FlagPingAck, 0, pingData[:])
-	conn := &fakeConn{reads: [][]byte{
-		[]byte(xhttp2.ClientPreface),
-		settingsFrame(),
-		bytes.Join([][]byte{pingAck, headersFrame(3)}, nil),
-	}}
-	helper := &recordingHelper{}
-	tc := newTrackedConn(conn, helper.TrackConnection).(*TrackedConn)
-	tc.idleTimeout = noIdleTimeout
-	tc.idle.closing.Store(true) // as if closeIdle wrote the first GOAWAY
+	t.Run("after PING ACK", func(t *testing.T) {
+		pingAck := rawFrame(xhttp2.FramePing, xhttp2.FlagPingAck, 0, pingData[:])
+		conn := &fakeConn{reads: [][]byte{
+			[]byte(xhttp2.ClientPreface),
+			settingsFrame(),
+			bytes.Join([][]byte{pingAck, headersFrame(3)}, nil),
+		}}
+		helper := &recordingHelper{}
+		tc := newTrackedConn(conn, helper.TrackConnection).(*TrackedConn)
+		tc.idleTimeout = noIdleTimeout
+		tc.idle.closing.Store(true) // as if closeIdle wrote the first GOAWAY
 
-	var got []byte
-	b := make([]byte, 5)
-	for {
-		n, err := tc.Read(b)
-		got = append(got, b[:n]...)
-		if err != nil {
-			break
+		var got []byte
+		b := make([]byte, 5)
+		for {
+			n, err := tc.Read(b)
+			got = append(got, b[:n]...)
+			if err != nil {
+				break
+			}
 		}
+		want := bytes.Join([][]byte{[]byte(xhttp2.ClientPreface), settingsFrame(), pingAck, clientGoAway, headersFrame(3)}, nil)
+		assert.Equal(t, want, got)
+		assert.Equal(t, uint32(0), lastStreamID(tc), "must not count streams read after the GOAWAY")
+		assert.True(t, isClosed(tc.pingAcked))
+	})
+
+	t.Run("injectWanted with buffer smaller than GOAWAY", func(t *testing.T) {
+		// clientGoAway is 17 bytes (9-byte header + 8-byte payload). Reading
+		// into a buffer smaller than 17 bytes when injectWanted fires must
+		// split clientGoAway across Read calls without dropping or corrupting
+		// any bytes, followed cleanly by subsequent frames.
+		require.Len(t, clientGoAway, frameHeaderLen+8)
+		conn := &fakeConn{reads: [][]byte{
+			[]byte(xhttp2.ClientPreface),
+			settingsFrame(),
+			headersFrame(1),
+			headersFrame(3),
+		}}
+		helper := &recordingHelper{}
+		tc := newTrackedConn(conn, helper.TrackConnection).(*TrackedConn)
+		tc.idleTimeout = noIdleTimeout
+
+		var got []byte
+		// Read preface, SETTINGS, and stream 1 HEADERS so tc is tracked,
+		// sawSettings is true, and rscan is at a frame boundary.
+		wantPrefix := bytes.Join([][]byte{[]byte(xhttp2.ClientPreface), settingsFrame(), headersFrame(1)}, nil)
+		buf := make([]byte, 128)
+		for len(got) < len(wantPrefix) {
+			n, err := tc.Read(buf[:len(wantPrefix)-len(got)])
+			require.NoError(t, err)
+			got = append(got, buf[:n]...)
+		}
+		require.Equal(t, wantPrefix, got)
+		require.True(t, tc.sawSettings)
+		require.True(t, tc.rscan.atBoundary())
+
+		// Simulate PING ACK timeout requesting injection at next boundary.
+		tc.idle.inject.Store(injectWanted)
+
+		// Read the injected 17-byte GOAWAY and the trailing frame through a
+		// 5-byte buffer (< 17 bytes).
+		small := make([]byte, 5)
+		n, err := tc.Read(small)
+		require.NoError(t, err)
+		assert.Equal(t, 5, n)
+		assert.Equal(t, clientGoAway[:5], small[:n])
+		assert.Len(t, tc.injecting, len(clientGoAway)-5, "remaining GOAWAY bytes must stay queued in tc.injecting")
+		assert.True(t, isClosed(tc.idle.injected))
+		got = append(got, small[:n]...)
+
+		for {
+			n, err := tc.Read(small)
+			got = append(got, small[:n]...)
+			if err != nil {
+				require.ErrorIs(t, err, io.EOF)
+				break
+			}
+		}
+		want := bytes.Join([][]byte{wantPrefix, clientGoAway, headersFrame(3)}, nil)
+		assert.Equal(t, want, got)
+		assert.Equal(t, uint32(1), lastStreamID(tc), "must not count streams read after the GOAWAY")
+	})
+}
+
+// wakeCountingConn wraps a [net.Conn] and counts how many times wakeReader
+// installs aLongTimeAgo as the read deadline.
+type wakeCountingConn struct {
+	net.Conn
+	wakes *atomic.Int32
+}
+
+func (c *wakeCountingConn) SetReadDeadline(t time.Time) error {
+	if t.Equal(aLongTimeAgo) {
+		c.wakes.Add(1)
 	}
-	want := bytes.Join([][]byte{[]byte(xhttp2.ClientPreface), settingsFrame(), pingAck, clientGoAway, headersFrame(3)}, nil)
-	assert.Equal(t, want, got)
-	assert.Equal(t, uint32(0), lastStreamID(tc), "must not count streams read after the GOAWAY")
-	assert.True(t, isClosed(tc.pingAcked))
+	return c.Conn.SetReadDeadline(t)
 }
 
 func TestTrackedConnIdleCloseDeadlines(t *testing.T) {

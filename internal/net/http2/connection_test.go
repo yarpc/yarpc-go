@@ -697,6 +697,12 @@ func TestTrackedConnWrite(t *testing.T) {
 			want:   cat(firstGoAway(), serverGoAway, goAwayFrame(1)),
 		},
 		{
+			desc:   "lower server GOAWAY after the second GOAWAY, then repeated",
+			before: secondGoAway,
+			writes: [][]byte{goAwayFrame(1), goAwayFrame(1)},
+			want:   cat(firstGoAway(), serverGoAway, goAwayFrame(1)), // sentLastStreamID lowered to 1
+		},
+		{
 			desc:   "server GOAWAY with an error after the second GOAWAY",
 			before: secondGoAway,
 			writes: [][]byte{errGoAway.Bytes()},
@@ -717,6 +723,26 @@ func TestTrackedConnWrite(t *testing.T) {
 			},
 			writes: [][]byte{cat(data[5:], serverGoAway)},
 			want:   cat(data, firstGoAway(), serverGoAway),
+		},
+		{
+			desc: "lower server GOAWAY, second GOAWAY pending",
+			before: func(tc *TrackedConn) {
+				_, err := tc.Write(data[:5])
+				require.NoError(t, err)
+				secondGoAway(tc)
+			},
+			writes: [][]byte{cat(data[5:], goAwayFrame(1))},
+			want:   cat(data, firstGoAway(), goAwayFrame(1)), // server's lower lastStreamID overrides pending second GOAWAY
+		},
+		{
+			desc: "server error GOAWAY, second GOAWAY pending",
+			before: func(tc *TrackedConn) {
+				_, err := tc.Write(data[:5])
+				require.NoError(t, err)
+				secondGoAway(tc)
+			},
+			writes: [][]byte{cat(data[5:], errGoAway.Bytes())},
+			want:   cat(data, firstGoAway(), errGoAway.Bytes()), // must not flush NO_ERROR GOAWAY after error GOAWAY
 		},
 		{
 			desc: "second GOAWAY pending in a header block",
