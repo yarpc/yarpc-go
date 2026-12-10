@@ -994,7 +994,200 @@ func TestTrackedConnWrite(t *testing.T) {
 			assert.Equal(t, errWrite, err)
 			assert.Zero(t, n)
 		})
+
+		t.Run("short write on split non-GOAWAY header retains bytes and stays off boundary", func(t *testing.T) {
+			for _, limit := range []int{2, 6} {
+				t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
+					conn := &shortWriteConn{}
+					tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+					tc.tracked.Store(true)
+					tc.prefaceSent = true
+
+					frame := rawFrame(xhttp2.FrameSettings, xhttp2.FlagSettingsAck, 0, nil)
+					n, err := tc.Write(frame[:4])
+					require.NoError(t, err)
+					require.Equal(t, 4, n)
+
+					conn.setLimit(limit, os.ErrDeadlineExceeded)
+					n, err = tc.Write(frame[4:])
+					require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+					assert.Equal(t, max(0, limit-4), n)
+
+					tc.wmu.Lock()
+					atBoundary := tc.atBoundaryLocked()
+					tc.wmu.Unlock()
+					assert.False(t, atBoundary, "must not report frame boundary after short write of buffered header")
+
+					// Closing/writing owed GOAWAY mid-truncated-header must not corrupt the wire.
+					tc.writeOwedFrames()
+					assert.Equal(t, limit, conn.written.Len(), "writeOwedFrames must not inject GOAWAY into truncated frame")
+
+					// Retrying the unwritten tail must complete the exact frame, then flush pending GOAWAYs.
+					m, err := tc.Write(frame[4+n:])
+					require.NoError(t, err)
+					assert.Equal(t, len(frame)-4-n, m)
+					assert.Equal(t, cat(frame, firstGoAway(), goAwayFrame(0)), conn.written.Bytes())
+				})
+			}
+		})
+
+		t.Run("short write on passthrough frame rewinds scanner for retry", func(t *testing.T) {
+			for _, limit := range []int{5, frameHeaderLen + 2} {
+				t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
+					conn := &shortWriteConn{}
+					tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+					tc.tracked.Store(true)
+					tc.prefaceSent = true
+
+					conn.setLimit(limit, os.ErrDeadlineExceeded)
+					n, err := tc.Write(data)
+					require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+					require.Equal(t, limit, n)
+
+					tc.wmu.Lock()
+					atBoundary := tc.atBoundaryLocked()
+					tc.wmu.Unlock()
+					assert.False(t, atBoundary, "must not report frame boundary after short passthrough write")
+
+					tc.writeOwedFrames()
+					assert.Equal(t, limit, conn.written.Len(), "writeOwedFrames must not inject GOAWAY mid-frame")
+
+					m, err := tc.Write(data[n:])
+					require.NoError(t, err)
+					assert.Equal(t, len(data)-n, m)
+					assert.Equal(t, cat(data, firstGoAway(), goAwayFrame(0)), conn.written.Bytes())
+				})
+			}
+		})
+
+		t.Run("short write on server GOAWAY retains state for retry", func(t *testing.T) {
+			t.Run("split prefix short write before prev", func(t *testing.T) {
+				conn := &shortWriteConn{}
+				tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+				tc.tracked.Store(true)
+				tc.prefaceSent = true
+
+				n, err := tc.Write(serverGoAway[:10])
+				require.NoError(t, err)
+				require.Equal(t, 10, n)
+
+				// Write 1 = firstGoAway succeeds; Write 2 = serverGoAway short-writes 2 bytes.
+				conn.setLimitAtWrite(2, 2, os.ErrDeadlineExceeded)
+				n, err = tc.Write(serverGoAway[10:])
+				require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+				assert.Zero(t, n)
+
+				tc.wmu.Lock()
+				atBoundary := tc.atBoundaryLocked()
+				tc.wmu.Unlock()
+				assert.False(t, atBoundary, "must not report frame boundary after short write of server GOAWAY")
+
+				m, err := tc.Write(serverGoAway[10:])
+				require.NoError(t, err)
+				assert.Equal(t, len(serverGoAway)-10, m)
+				assert.Equal(t, cat(firstGoAway(), serverGoAway), conn.written.Bytes())
+			})
+
+			t.Run("single write short write on server GOAWAY", func(t *testing.T) {
+				conn := &shortWriteConn{}
+				tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+				tc.tracked.Store(true)
+				tc.prefaceSent = true
+
+				// Write 1 = firstGoAway succeeds; Write 2 = serverGoAway short-writes 5 bytes.
+				conn.setLimitAtWrite(2, 5, os.ErrDeadlineExceeded)
+				n, err := tc.Write(serverGoAway)
+				require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+				assert.Equal(t, 5, n)
+
+				tc.wmu.Lock()
+				atBoundary := tc.atBoundaryLocked()
+				tc.wmu.Unlock()
+				assert.False(t, atBoundary)
+
+				m, err := tc.Write(serverGoAway[n:])
+				require.NoError(t, err)
+				assert.Equal(t, len(serverGoAway)-n, m)
+				assert.Equal(t, cat(firstGoAway(), serverGoAway), conn.written.Bytes())
+			})
+
+			t.Run("clamped error GOAWAY short write across retry", func(t *testing.T) {
+				conn := &shortWriteConn{}
+				tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+				tc.tracked.Store(true)
+				tc.prefaceSent = true
+				secondGoAway(tc)
+				conn.written.Reset()
+
+				raw := errGoAway5.Bytes()
+				n, err := tc.Write(raw[:10])
+				require.NoError(t, err)
+				require.Equal(t, 10, n)
+
+				conn.setLimit(11, os.ErrDeadlineExceeded)
+				n, err = tc.Write(raw[10:])
+				require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+				assert.Equal(t, 1, n)
+
+				m, err := tc.Write(raw[11:])
+				require.NoError(t, err)
+				assert.Equal(t, len(raw)-11, m)
+				assert.Equal(t, errGoAway.Bytes(), conn.written.Bytes())
+			})
+		})
+
+		t.Run("short write on pending GOAWAY flush retains tail", func(t *testing.T) {
+			conn := &shortWriteConn{}
+			tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+			tc.tracked.Store(true)
+			tc.prefaceSent = true
+
+			conn.setLimit(10, os.ErrDeadlineExceeded)
+			err := tc.advance(goAwayFirst)
+			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+
+			tc.wmu.Lock()
+			atBoundary := tc.atBoundaryLocked()
+			tc.wmu.Unlock()
+			assert.False(t, atBoundary, "must not report frame boundary while pending GOAWAY is partially written")
+
+			// Subsequent Write must finish flushing the remaining tail of firstGoAway before writing data.
+			n, err := tc.Write(data)
+			require.NoError(t, err)
+			assert.Equal(t, len(data), n)
+			assert.Equal(t, cat(firstGoAway(), data), conn.written.Bytes())
+		})
 	})
+}
+
+type shortWriteConn struct {
+	stubConn
+	written      bytes.Buffer
+	writes       int
+	limitOnWrite int
+	limit        int
+	limitErr     error
+}
+
+func (c *shortWriteConn) setLimit(limit int, err error) {
+	c.limitOnWrite = c.writes + 1
+	c.limit = limit
+	c.limitErr = err
+}
+
+func (c *shortWriteConn) setLimitAtWrite(writeNum, limit int, err error) {
+	c.limitOnWrite = writeNum
+	c.limit = limit
+	c.limitErr = err
+}
+
+func (c *shortWriteConn) Write(b []byte) (int, error) {
+	c.writes++
+	if c.limitOnWrite == c.writes && c.limit < len(b) {
+		n, _ := c.written.Write(b[:c.limit])
+		return n, c.limitErr
+	}
+	return c.written.Write(b)
 }
 
 // TestTrackedConnWriteHeaderBlock writes a response header block too large
