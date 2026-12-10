@@ -954,6 +954,71 @@ func TestInboundH2CIdleCloseLateSettings(t *testing.T) {
 	c.readUntilClosed(t)
 }
 
+// TestInboundH2CIdleCloseProgressingUpload verifies that a client whose PING
+// ACK is held back while it streams a slow, misaligned multi-frame upload
+// (where each write straddles a frame boundary) still triggers client GOAWAY
+// injection at the first intra-read frame boundary, so the upload completes
+// instead of being hard-closed when HTTP2IdleCloseTimeout elapses.
+func TestInboundH2CIdleCloseProgressingUpload(t *testing.T) {
+	t.Parallel()
+	const (
+		shortIdle       = 200 * time.Millisecond
+		idleCloseCap    = 1500 * time.Millisecond
+		numFrames       = 12
+		framePayloadLen = 5000 // 5009B frame, misaligned with 4KiB bufio.Reader
+		splitOffset     = 2500
+		chunkDelay      = 175 * time.Millisecond // 12 * 175ms = 2.1s > idleCloseCap
+	)
+
+	_, _, c := startIdleH2C(t, IdleTimeout(shortIdle), HTTP2IdleCloseTimeout(idleCloseCap))
+	assert.Equal(t, uint32(math.MaxInt32), c.nextGoAway(t),
+		"first GOAWAY must reserve the whole stream ID space")
+	c.nextPing(t) // held back: never acknowledged
+
+	// Build numFrames DATA frames on stream 3 and feed them in writes that
+	// always start and end in the middle of a frame, while crossing a clean
+	// frame boundary inside each write.
+	var (
+		rawFrames [][]byte
+		wantBody  bytes.Buffer
+	)
+	for i := 0; i < numFrames; i++ {
+		payload := bytes.Repeat([]byte{byte('a' + i%26)}, framePayloadLen)
+		wantBody.Write(payload)
+		var buf bytes.Buffer
+		require.NoError(t, http2.NewFramer(&buf, nil).WriteData(3, i == numFrames-1, payload))
+		rawFrames = append(rawFrames, buf.Bytes())
+	}
+
+	c.writeHeaders(t, 3, h2cRequestHeaders("block"))
+	c.openWindow(t, 3, uint32(wantBody.Len()+65536))
+
+	writeDone := make(chan error, 1)
+	go func() {
+		if _, err := c.conn.Write(rawFrames[0][:splitOffset]); err != nil {
+			writeDone <- err
+			return
+		}
+		for i := 1; i < len(rawFrames); i++ {
+			time.Sleep(chunkDelay)
+			chunk := append(append([]byte(nil), rawFrames[i-1][splitOffset:]...), rawFrames[i][:splitOffset]...)
+			if _, err := c.conn.Write(chunk); err != nil {
+				writeDone <- err
+				return
+			}
+		}
+		time.Sleep(chunkDelay)
+		_, err := c.conn.Write(rawFrames[len(rawFrames)-1][splitOffset:])
+		writeDone <- err
+	}()
+
+	last, bodies := c.nextGoAwayWithResponses(t, 3)
+	require.NoError(t, <-writeDone, "progressing upload must not be aborted by HTTP2IdleCloseTimeout")
+	assert.Equal(t, uint32(3), last, "second GOAWAY must carry stream 3")
+	assert.Equal(t, wantBody.String(), bodies[3], "progressing upload must be served in full")
+	c.readUntilClosed(t)
+}
+
 // xNetUsesServerWrap reports whether x/net/http2 is built with Go 1.27's
 // net/http wrapper (server_wrap.go), where ServeConn with a non-nil BaseConfig
 // spins up a one-off http.Server so http.Server.Shutdown cannot reach hijacked

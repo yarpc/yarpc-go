@@ -27,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -173,6 +174,173 @@ func TestTrackedConnIdleClose(t *testing.T) {
 		p.tc.ConnState(http.StateActive)
 		p.tc.closeIdle()
 		assert.False(t, p.tc.idle.closing.Load(), "must not close active connections")
+	})
+
+	t.Run("stale callback after Active then Idle does not close early", func(t *testing.T) {
+		t.Parallel()
+		p := newIdlePipe(t, noIdleTimeout, headersFrame(1))
+
+		// Simulate a new request completing and resetting the idle timer to a
+		// new deadline (noIdleTimeout = 1h) after an earlier AfterFunc callback
+		// was already scheduled.
+		goIdle(p.tc)
+		done := startCloseIdle(p.tc)
+		p.assertSilent(t, 50*time.Millisecond, "stale callback must not send GOAWAY before the new idle deadline")
+		awaitDone(t, done, "stale closeIdle must return immediately")
+		assert.False(t, p.tc.idle.closing.Load(), "stale callback must not mark the connection closing")
+	})
+
+	t.Run("blocked writer does not prevent closeIdle timeout", func(t *testing.T) {
+		t.Run("another writer holds write lock", func(t *testing.T) {
+			t.Parallel()
+			conn := newBlockingWriteConn(append([]byte(xhttp2.ClientPreface), settingsFrame()...))
+			tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+			tc.idleTimeout = noIdleTimeout
+			tc.idleCloseTimeout = 100 * time.Millisecond
+			t.Cleanup(func() { _ = tc.Close() })
+
+			_, err := tc.Read(make([]byte, 256))
+			require.NoError(t, err)
+			require.True(t, tc.tracked.Load())
+			_, err = tc.Write(settingsFrame())
+			require.NoError(t, err)
+
+			conn.startBlockingWrites()
+			writeErr := make(chan error, 1)
+			go func() {
+				_, err := tc.Write(rawFrame(xhttp2.FrameData, 0, 1, []byte("stuck")))
+				writeErr <- err
+			}()
+			<-conn.writeStarted
+
+			start := time.Now()
+			done := startCloseIdle(tc)
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				conn.unblock()
+				require.FailNow(t, "closeIdle blocked past idleCloseTimeout behind stuck writer")
+			}
+			assert.GreaterOrEqual(t, time.Since(start), tc.idleCloseTimeout*9/10)
+			assert.True(t, tc.isClosed(), "must close the connection when idleCloseTimeout elapses")
+			assert.Error(t, <-writeErr, "stuck writer must unblock with an error")
+		})
+
+		t.Run("first GOAWAY write blocks", func(t *testing.T) {
+			t.Parallel()
+			conn := newBlockingWriteConn(append([]byte(xhttp2.ClientPreface), settingsFrame()...))
+			tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+			tc.idleTimeout = noIdleTimeout
+			tc.idleCloseTimeout = 100 * time.Millisecond
+			t.Cleanup(func() { _ = tc.Close() })
+
+			_, err := tc.Read(make([]byte, 256))
+			require.NoError(t, err)
+			require.True(t, tc.tracked.Load())
+			_, err = tc.Write(settingsFrame())
+			require.NoError(t, err)
+
+			conn.startBlockingWrites()
+			start := time.Now()
+			done := startCloseIdle(tc)
+			<-conn.writeStarted
+
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				conn.unblock()
+				require.FailNow(t, "closeIdle blocked past idleCloseTimeout on first GOAWAY write")
+			}
+			assert.GreaterOrEqual(t, time.Since(start), tc.idleCloseTimeout*9/10)
+			assert.True(t, tc.isClosed(), "must close the connection when first GOAWAY write blocks past idleCloseTimeout")
+		})
+
+		t.Run("writer blocks after first GOAWAY", func(t *testing.T) {
+			t.Parallel()
+			conn := newBlockingWriteConn(append([]byte(xhttp2.ClientPreface), settingsFrame()...))
+			tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+			tc.idleTimeout = noIdleTimeout
+			tc.idleCloseTimeout = 150 * time.Millisecond
+			t.Cleanup(func() { _ = tc.Close() })
+
+			_, err := tc.Read(make([]byte, 256))
+			require.NoError(t, err)
+			require.True(t, tc.tracked.Load())
+			_, err = tc.Write(settingsFrame())
+			require.NoError(t, err)
+
+			done := startCloseIdle(tc)
+			require.Eventually(t, func() bool {
+				return conn.writeCount() >= 2 // settings + firstGoAway
+			}, time.Second, time.Millisecond)
+
+			conn.startBlockingWrites()
+			writeErr := make(chan error, 1)
+			go func() {
+				_, err := tc.Write(rawFrame(xhttp2.FrameData, 0, 1, []byte("stuck")))
+				writeErr <- err
+			}()
+			<-conn.writeStarted
+
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				conn.unblock()
+				require.FailNow(t, "closeIdle blocked past idleCloseTimeout waiting to write second GOAWAY")
+			}
+			assert.True(t, tc.isClosed(), "must close the connection even when writer is stuck after first GOAWAY")
+			assert.Error(t, <-writeErr, "stuck writer must unblock with an error")
+		})
+	})
+
+	t.Run("hard idle close stops reading before second GOAWAY", func(t *testing.T) {
+		t.Parallel()
+		readEntered := make(chan struct{})
+		releaseRead := make(chan struct{})
+		conn := &gatedReadConn{
+			reads:       [][]byte{bytes.Join([][]byte{[]byte(xhttp2.ClientPreface), settingsFrame(), headersFrame(1)}, nil)},
+			gatedRead:   headersFrame(3),
+			readEntered: readEntered,
+			releaseRead: releaseRead,
+		}
+		tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+		tc.idleTimeout = noIdleTimeout
+		tc.idleCloseTimeout = 100 * time.Millisecond
+		t.Cleanup(func() { _ = tc.Close() })
+
+		_, err := tc.Read(make([]byte, 1024))
+		require.NoError(t, err)
+		require.True(t, tc.tracked.Load())
+		_, err = tc.Write(settingsFrame())
+		require.NoError(t, err)
+		conn.mu.Lock()
+		conn.written.Reset()
+		conn.mu.Unlock()
+
+		type readResult struct {
+			n   int
+			err error
+		}
+		readRes := make(chan readResult, 1)
+		go func() {
+			n, err := tc.Read(make([]byte, 1024))
+			readRes <- readResult{n: n, err: err}
+		}()
+		<-readEntered
+
+		done := startCloseIdle(tc)
+		awaitDone(t, done, "closeIdle must finish at idleCloseTimeout")
+		conn.mu.Lock()
+		written := append([]byte(nil), conn.written.Bytes()...)
+		conn.mu.Unlock()
+		assert.Equal(t, append(firstGoAway(), goAwayFrame(1)...), written,
+			"hard idle close must advertise lastStreamID=1")
+
+		close(releaseRead)
+		res := <-readRes
+		assert.ErrorIs(t, res.err, net.ErrClosed,
+			"Read must not deliver stream 3 after hard idle close wrote GOAWAY(1)")
+		assert.Zero(t, res.n)
 	})
 
 	t.Run("client acknowledges", func(t *testing.T) {
@@ -662,6 +830,191 @@ func TestTrackedConnIdleCloseShortReads(t *testing.T) {
 		assert.Equal(t, want, got)
 		assert.Equal(t, uint32(1), lastStreamID(tc), "must not count streams read after the GOAWAY")
 	})
+
+	t.Run("injectWanted injects at intra-read boundary", func(t *testing.T) {
+		t.Run("between DATA and next HEADERS + partial DATA", func(t *testing.T) {
+			data1 := rawFrame(xhttp2.FrameData, 0, 1, bytes.Repeat([]byte("a"), 20))
+			data3 := rawFrame(xhttp2.FrameData, 0, 3, bytes.Repeat([]byte("b"), 20))
+			prefix := bytes.Join([][]byte{
+				[]byte(xhttp2.ClientPreface),
+				settingsFrame(),
+				headersFrame(1),
+				data1[:frameHeaderLen+4],
+			}, nil)
+			// Single read that finishes data1 (a frame boundary!), then opens
+			// stream 3 and ends mid-data3 (not at a frame boundary).
+			straddling := bytes.Join([][]byte{
+				data1[frameHeaderLen+4:],
+				headersFrame(3),
+				data3[:frameHeaderLen+4],
+			}, nil)
+			tail := data3[frameHeaderLen+4:]
+
+			conn := &fakeConn{reads: [][]byte{prefix, straddling, tail}}
+			tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+			tc.idleTimeout = noIdleTimeout
+
+			buf := make([]byte, 4096)
+			n, err := tc.Read(buf)
+			require.NoError(t, err)
+			got := append([]byte(nil), buf[:n]...)
+			require.Equal(t, prefix, got)
+			require.False(t, tc.rscan.atBoundary(), "must start in middle of DATA frame 1")
+
+			tc.idle.inject.Store(injectWanted)
+
+			for {
+				n, err := tc.Read(buf)
+				got = append(got, buf[:n]...)
+				if err != nil {
+					require.ErrorIs(t, err, io.EOF)
+					break
+				}
+			}
+			want := bytes.Join([][]byte{
+				[]byte(xhttp2.ClientPreface),
+				settingsFrame(),
+				headersFrame(1),
+				data1,
+				clientGoAway,
+				headersFrame(3),
+				data3,
+			}, nil)
+			assert.Equal(t, want, got, "must inject GOAWAY at the first frame boundary inside the read")
+			assert.Equal(t, uint32(1), lastStreamID(tc),
+				"must not count stream 3 arriving after the intra-read boundary")
+			assert.True(t, isClosed(tc.idle.injected))
+		})
+
+		t.Run("after completing HEADERS block before next stream", func(t *testing.T) {
+			h3 := rawFrame(xhttp2.FrameHeaders, xhttp2.FlagHeadersEndHeaders, 3, []byte{0x82, 0x86, 0x84, 0x41})
+			data5 := rawFrame(xhttp2.FrameData, 0, 5, bytes.Repeat([]byte("c"), 20))
+			prefix := bytes.Join([][]byte{
+				[]byte(xhttp2.ClientPreface),
+				settingsFrame(),
+				headersFrame(1),
+				h3[:frameHeaderLen+1],
+			}, nil)
+			straddling := bytes.Join([][]byte{
+				h3[frameHeaderLen+1:],
+				headersFrame(5),
+				data5[:frameHeaderLen+4],
+			}, nil)
+			tail := data5[frameHeaderLen+4:]
+
+			conn := &fakeConn{reads: [][]byte{prefix, straddling, tail}}
+			tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+			tc.idleTimeout = noIdleTimeout
+
+			buf := make([]byte, 4096)
+			n, err := tc.Read(buf)
+			require.NoError(t, err)
+			got := append([]byte(nil), buf[:n]...)
+			require.Equal(t, prefix, got)
+
+			tc.idle.inject.Store(injectWanted)
+
+			for {
+				n, err := tc.Read(buf)
+				got = append(got, buf[:n]...)
+				if err != nil {
+					require.ErrorIs(t, err, io.EOF)
+					break
+				}
+			}
+			want := bytes.Join([][]byte{
+				[]byte(xhttp2.ClientPreface),
+				settingsFrame(),
+				headersFrame(1),
+				h3,
+				clientGoAway,
+				headersFrame(5),
+				data5,
+			}, nil)
+			assert.Equal(t, want, got, "must inject GOAWAY right after stream 3's HEADERS completes")
+			assert.Equal(t, uint32(3), lastStreamID(tc),
+				"stream 3 completed before the injected GOAWAY; stream 5 arrived after")
+		})
+	})
+}
+
+// blockingWriteConn is a [net.Conn] whose Write blocks once armed until either
+// Close is called or SetWriteDeadline is set in the past.
+type blockingWriteConn struct {
+	stubConn
+	mu           sync.Mutex
+	reads        [][]byte
+	blockWrites  bool
+	writes       int
+	writeStarted chan struct{}
+	startedOnce  sync.Once
+	unblocked    chan struct{}
+	unblockOnce  sync.Once
+}
+
+func newBlockingWriteConn(reads ...[]byte) *blockingWriteConn {
+	return &blockingWriteConn{
+		reads:        reads,
+		writeStarted: make(chan struct{}),
+		unblocked:    make(chan struct{}),
+	}
+}
+
+func (c *blockingWriteConn) startBlockingWrites() {
+	c.mu.Lock()
+	c.blockWrites = true
+	c.mu.Unlock()
+}
+
+func (c *blockingWriteConn) unblock() {
+	c.unblockOnce.Do(func() { close(c.unblocked) })
+}
+
+func (c *blockingWriteConn) writeCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.writes
+}
+
+func (c *blockingWriteConn) Read(b []byte) (int, error) {
+	c.mu.Lock()
+	if len(c.reads) > 0 {
+		chunk := c.reads[0]
+		n := copy(b, chunk)
+		if c.reads[0] = chunk[n:]; len(c.reads[0]) == 0 {
+			c.reads = c.reads[1:]
+		}
+		c.mu.Unlock()
+		return n, nil
+	}
+	c.mu.Unlock()
+	<-c.unblocked
+	return 0, io.EOF
+}
+
+func (c *blockingWriteConn) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	c.writes++
+	block := c.blockWrites
+	c.mu.Unlock()
+	if !block {
+		return len(b), nil
+	}
+	c.startedOnce.Do(func() { close(c.writeStarted) })
+	<-c.unblocked
+	return 0, os.ErrDeadlineExceeded
+}
+
+func (c *blockingWriteConn) SetWriteDeadline(t time.Time) error {
+	if !t.IsZero() && !t.After(time.Now()) {
+		c.unblock()
+	}
+	return nil
+}
+
+func (c *blockingWriteConn) Close() error {
+	c.unblock()
+	return nil
 }
 
 // wakeCountingConn wraps a [net.Conn] and counts how many times wakeReader

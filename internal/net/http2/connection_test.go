@@ -572,7 +572,96 @@ func TestTrackedConnClose(t *testing.T) {
 		tc.wmu.Unlock()
 		assert.Equal(t, []string{"Close"}, conn.calls)
 	})
+
+	t.Run("stops reading before writing second GOAWAY", func(t *testing.T) {
+		// Simulate the race where the underlying Read returns a new HEADERS
+		// frame right as Close writes the second GOAWAY(1). Close must prevent
+		// Read from handing stream 3 to the HTTP/2 server once GOAWAY(1) is
+		// chosen.
+		readEntered := make(chan struct{})
+		releaseRead := make(chan struct{})
+		conn := &gatedReadConn{
+			reads:       [][]byte{append([]byte(xhttp2.ClientPreface), headersFrame(1)...)},
+			gatedRead:   headersFrame(3),
+			readEntered: readEntered,
+			releaseRead: releaseRead,
+		}
+		tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+		buf := make([]byte, 1024)
+		_, err := tc.Read(buf)
+		require.NoError(t, err)
+		require.True(t, tc.tracked.Load())
+		_, err = tc.Write(settingsFrame())
+		require.NoError(t, err)
+		conn.written.Reset()
+
+		type readResult struct {
+			n   int
+			err error
+		}
+		readRes := make(chan readResult, 1)
+		go func() {
+			n, err := tc.Read(make([]byte, 1024))
+			readRes <- readResult{n: n, err: err}
+		}()
+		<-readEntered
+
+		tc.shuttingDown.Store(true)
+		require.NoError(t, tc.Close())
+		assert.Equal(t, append(firstGoAway(), goAwayFrame(1)...), conn.written.Bytes(),
+			"Close must advertise lastStreamID=1")
+
+		close(releaseRead)
+		res := <-readRes
+		assert.ErrorIs(t, res.err, net.ErrClosed,
+			"Read must not deliver stream 3 to the HTTP/2 server after Close wrote GOAWAY(1)")
+		assert.Zero(t, res.n)
+	})
 }
+
+// gatedReadConn serves initial reads immediately, then blocks the next Read on
+// releaseRead and returns gatedRead even if Close was called in the meantime
+// (modeling a kernel Read returning bytes concurrently with Close).
+type gatedReadConn struct {
+	stubConn
+	mu          sync.Mutex
+	reads       [][]byte
+	gatedRead   []byte
+	readEntered chan struct{}
+	releaseRead chan struct{}
+	gated       bool
+	written     bytes.Buffer
+}
+
+func (c *gatedReadConn) Read(b []byte) (int, error) {
+	c.mu.Lock()
+	if len(c.reads) > 0 {
+		chunk := c.reads[0]
+		n := copy(b, chunk)
+		if c.reads[0] = chunk[n:]; len(c.reads[0]) == 0 {
+			c.reads = c.reads[1:]
+		}
+		c.mu.Unlock()
+		return n, nil
+	}
+	if !c.gated {
+		c.gated = true
+		c.mu.Unlock()
+		close(c.readEntered)
+		<-c.releaseRead
+		return copy(b, c.gatedRead), nil
+	}
+	c.mu.Unlock()
+	return 0, io.EOF
+}
+
+func (c *gatedReadConn) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.written.Write(b)
+}
+
+func (c *gatedReadConn) Close() error { return nil }
 
 func TestTrackedConnWrite(t *testing.T) {
 	data := rawFrame(xhttp2.FrameData, 0, 1, []byte("hello"))
@@ -583,6 +672,10 @@ func TestTrackedConnWrite(t *testing.T) {
 	}
 	var errGoAway bytes.Buffer
 	require.NoError(t, xhttp2.NewFramer(&errGoAway, nil).WriteGoAway(3, xhttp2.ErrCodeProtocol, nil))
+	var errGoAway5 bytes.Buffer
+	require.NoError(t, xhttp2.NewFramer(&errGoAway5, nil).WriteGoAway(5, xhttp2.ErrCodeProtocol, nil))
+	var debugGoAway bytes.Buffer
+	require.NoError(t, xhttp2.NewFramer(&debugGoAway, nil).WriteGoAway(3, xhttp2.ErrCodeNo, []byte("debug-data")))
 	headerBlockStart := rawFrame(xhttp2.FrameHeaders, 0, 1, []byte{0x82})
 	headerBlockEnd := rawFrame(xhttp2.FrameContinuation, xhttp2.FlagContinuationEndHeaders, 1, []byte{0x84})
 	cat := func(frames ...[]byte) []byte { return bytes.Join(frames, nil) }
@@ -645,7 +738,7 @@ func TestTrackedConnWrite(t *testing.T) {
 		{
 			desc:   "server GOAWAY header split",
 			writes: [][]byte{serverGoAway[:4], serverGoAway[4:]},
-			want:   serverGoAway,
+			want:   cat(firstGoAway(), serverGoAway),
 		},
 		{
 			desc: "server GOAWAY header split, first GOAWAY pending",
@@ -655,7 +748,7 @@ func TestTrackedConnWrite(t *testing.T) {
 				require.NoError(t, tc.advance(goAwayFirst))
 			},
 			writes: [][]byte{cat(data[5:], serverGoAway[:4]), serverGoAway[4:]},
-			want:   cat(data, serverGoAway), // a first GOAWAY after it would raise the last stream ID
+			want:   cat(data, firstGoAway(), serverGoAway), // must preserve queued first GOAWAY at boundary before split server GOAWAY
 		},
 		{
 			desc: "first GOAWAY pending",
@@ -712,7 +805,37 @@ func TestTrackedConnWrite(t *testing.T) {
 			desc:   "repeated server GOAWAY split after the second GOAWAY",
 			before: secondGoAway,
 			writes: [][]byte{serverGoAway[:frameHeaderLen+2], serverGoAway[frameHeaderLen+2:]},
-			want:   cat(firstGoAway(), serverGoAway, serverGoAway), // only dropped as a whole
+			want:   cat(firstGoAway(), serverGoAway), // split duplicate must still be dropped
+		},
+		{
+			desc:   "higher server GOAWAY split after the second GOAWAY",
+			before: secondGoAway,
+			writes: [][]byte{goAwayFrame(5)[:frameHeaderLen+2], goAwayFrame(5)[frameHeaderLen+2:]},
+			want:   cat(firstGoAway(), serverGoAway), // a split server GOAWAY must not raise lastStreamID
+		},
+		{
+			desc:   "higher server GOAWAY header split after the second GOAWAY",
+			before: secondGoAway,
+			writes: [][]byte{goAwayFrame(5)[:4], goAwayFrame(5)[4:]},
+			want:   cat(firstGoAway(), serverGoAway),
+		},
+		{
+			desc:   "lower server GOAWAY split after the second GOAWAY, then repeated",
+			before: secondGoAway,
+			writes: [][]byte{goAwayFrame(1)[:frameHeaderLen+2], goAwayFrame(1)[frameHeaderLen+2:], goAwayFrame(1)},
+			want:   cat(firstGoAway(), serverGoAway, goAwayFrame(1)), // lowers sentLastStreamID across split writes
+		},
+		{
+			desc:   "higher server error GOAWAY split after the second GOAWAY",
+			before: secondGoAway,
+			writes: [][]byte{errGoAway5.Bytes()[:frameHeaderLen+2], errGoAway5.Bytes()[frameHeaderLen+2:]},
+			want:   cat(firstGoAway(), serverGoAway, errGoAway.Bytes()), // preserves error code while clamping lastStreamID to 3
+		},
+		{
+			desc:   "repeated server GOAWAY with debug data split after the second GOAWAY",
+			before: secondGoAway,
+			writes: [][]byte{debugGoAway.Bytes()[:frameHeaderLen+2], debugGoAway.Bytes()[frameHeaderLen+2 : goAwayFrameLen+2], cat(debugGoAway.Bytes()[goAwayFrameLen+2:], data)},
+			want:   cat(firstGoAway(), serverGoAway, data), // drops full split GOAWAY including debug data, keeps trailing frame
 		},
 		{
 			desc: "repeated server GOAWAY, second GOAWAY pending",
@@ -752,7 +875,27 @@ func TestTrackedConnWrite(t *testing.T) {
 				secondGoAway(tc)
 			},
 			writes: [][]byte{cat(data[5:], serverGoAway[:frameHeaderLen+2]), serverGoAway[frameHeaderLen+2:]},
-			want:   cat(data, serverGoAway), // must not flush pending GOAWAY after split server GOAWAY
+			want:   cat(data, firstGoAway(), serverGoAway), // must preserve queued first GOAWAY and drop pending second
+		},
+		{
+			desc: "lower server GOAWAY split, second GOAWAY pending",
+			before: func(tc *TrackedConn) {
+				_, err := tc.Write(data[:5])
+				require.NoError(t, err)
+				secondGoAway(tc)
+			},
+			writes: [][]byte{cat(data[5:], goAwayFrame(1)[:frameHeaderLen+2]), goAwayFrame(1)[frameHeaderLen+2:]},
+			want:   cat(data, firstGoAway(), goAwayFrame(1)),
+		},
+		{
+			desc: "server error GOAWAY split, second GOAWAY pending",
+			before: func(tc *TrackedConn) {
+				_, err := tc.Write(data[:5])
+				require.NoError(t, err)
+				secondGoAway(tc)
+			},
+			writes: [][]byte{cat(data[5:], errGoAway.Bytes()[:frameHeaderLen+2]), errGoAway.Bytes()[frameHeaderLen+2:]},
+			want:   cat(data, firstGoAway(), errGoAway.Bytes()),
 		},
 		{
 			desc: "second GOAWAY pending in a header block",
