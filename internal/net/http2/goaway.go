@@ -210,10 +210,11 @@ func (tc *TrackedConn) frameRead(start int, frame []byte) {
 	case xhttp2.FrameSettings:
 		tc.sawSettings = true
 	case xhttp2.FramePing:
-		if xhttp2.Flags(frame[4]).Has(xhttp2.FlagPingAck) &&
+		if (tc.shuttingDown.Load() || tc.idle.closing.Load()) &&
+			xhttp2.Flags(frame[4]).Has(xhttp2.FlagPingAck) &&
 			len(frame) == frameHeaderLen+len(pingData) && [8]byte(frame[frameHeaderLen:]) == pingData {
 			tc.ackRead = true
-			if (tc.shuttingDown.Load() || tc.idle.closing.Load()) && !tc.injected {
+			if !tc.injected {
 				tc.injectAt = start + len(frame)
 				tc.markInjected()
 			}
@@ -386,19 +387,27 @@ func (tc *TrackedConn) finishServerGoAwayLocked(prev int) (int, error) {
 // to inject a client GOAWAY so the HTTP/2 server stops admitting new streams
 // and writes the authoritative second GOAWAY itself.
 func (tc *TrackedConn) drain() {
-	if tc.advance(goAwayFirst) != nil {
-		return
-	}
 	pingTimer := time.NewTimer(pingAckTimeout)
+	defer pingTimer.Stop()
+
+	advDone := make(chan error, 1)
+	go func() {
+		advDone <- tc.advance(goAwayFirst)
+	}()
+
 	select {
-	case <-tc.pingAcked:
-		pingTimer.Stop()
-	case <-tc.idle.injected:
-		pingTimer.Stop()
-		return
-	case <-tc.closed:
-		pingTimer.Stop()
-		return
+	case err := <-advDone:
+		if err != nil {
+			return
+		}
+		select {
+		case <-tc.pingAcked:
+		case <-tc.idle.injected:
+			return
+		case <-tc.closed:
+			return
+		case <-pingTimer.C:
+		}
 	case <-pingTimer.C:
 	}
 	if tc.idle.inject.CompareAndSwap(injectNone, injectWanted) {
