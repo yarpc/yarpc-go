@@ -965,8 +965,10 @@ func TestInboundH2CShutdownServesStreamOpenedBeforePingAck(t *testing.T) {
 // END_HEADERS): the second GOAWAY must not advertise the incomplete stream as
 // processed.
 func TestInboundH2CShutdownMidHeadersStall(t *testing.T) {
+	shutdownTimeout := 2 * time.Second
+
 	t.Run("partial HEADERS payload", func(t *testing.T) {
-		inbound, h := startBlockingInbound(t)
+		inbound, h := startBlockingInbound(t, ShutdownTimeout(shutdownTimeout))
 		h.releaseAll()
 		c := dialManualPingH2C(t, inbound.Addr().String())
 		c.ping(t)
@@ -989,11 +991,19 @@ func TestInboundH2CShutdownMidHeadersStall(t *testing.T) {
 		h.assertNotCalled(t, "stream 3 must not reach the handler")
 
 		require.NoError(t, c.conn.Close())
-		awaitStopped(t, stopErr)
+		if xNetUsesServerWrap() {
+			// On Go 1.27 server_wrap.go, http.Server.Shutdown cannot reach
+			// hijacked h2c connections and a mid-frame stall blocks client
+			// GOAWAY injection, so GOAWAY(1) is sent safely when Stop closes
+			// the connection at ShutdownTimeout.
+			assert.ErrorIs(t, <-stopErr, context.DeadlineExceeded)
+		} else {
+			awaitStopped(t, stopErr)
+		}
 	})
 
 	t.Run("HEADERS without END_HEADERS", func(t *testing.T) {
-		inbound, h := startBlockingInbound(t)
+		inbound, h := startBlockingInbound(t, ShutdownTimeout(shutdownTimeout))
 		h.releaseAll()
 		c := dialManualPingH2C(t, inbound.Addr().String())
 		c.ping(t)
@@ -1013,7 +1023,11 @@ func TestInboundH2CShutdownMidHeadersStall(t *testing.T) {
 		h.assertNotCalled(t, "stream 1 must not reach the handler")
 
 		require.NoError(t, c.conn.Close())
-		awaitStopped(t, stopErr)
+		if xNetUsesServerWrap() {
+			assert.ErrorIs(t, <-stopErr, context.DeadlineExceeded)
+		} else {
+			awaitStopped(t, stopErr)
+		}
 	})
 }
 
@@ -1236,7 +1250,7 @@ func TestInboundH2CStopNeverDispatchesStreamAboveGoAway(t *testing.T) {
 		}
 
 		require.NoError(t, b.conn.Close())
-		_ = <-stopErr
+		<-stopErr
 	})
 }
 

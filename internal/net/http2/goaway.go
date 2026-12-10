@@ -85,22 +85,50 @@ type frameScanner struct {
 // payload for PING frames, and with the offset in p where the frame started:
 // negative if it started in an earlier call.
 func (s *frameScanner) scan(p []byte, fn func(start int, frame []byte)) {
-	s.scanWith(p, fn, nil)
+	s.scanWith(p, fn, nil, nil)
+}
+
+// updateHeaderBlock updates s.inHeaderBlock for a frame header with the given
+// type and flags.
+func (s *frameScanner) updateHeaderBlock(typ xhttp2.FrameType, flags xhttp2.Flags) {
+	switch typ {
+	case xhttp2.FrameHeaders, xhttp2.FramePushPromise, xhttp2.FrameContinuation:
+		// END_HEADERS is the same flag for all three.
+		s.inHeaderBlock = !flags.Has(xhttp2.FlagHeadersEndHeaders)
+	}
 }
 
 // scanWith behaves like scan and, if onHeaderBlock is non-nil, calls it with
 // the odd client stream ID of each HEADERS block once its entire payload and
-// any CONTINUATION frames through END_HEADERS have been scanned.
-func (s *frameScanner) scanWith(p []byte, fn func(start int, frame []byte), onHeaderBlock func(streamID uint32)) {
+// any CONTINUATION frames through END_HEADERS have been scanned. If onBoundary
+// is non-nil, it is called at every frame boundary (offset in p) and scanning
+// stops immediately when it returns true.
+func (s *frameScanner) scanWith(
+	p []byte,
+	fn func(start int, frame []byte),
+	onHeaderBlock func(streamID uint32),
+	onBoundary func(off int) bool,
+) {
+	if len(p) == 0 {
+		return
+	}
+	if onBoundary != nil && s.atBoundary() && onBoundary(0) {
+		return
+	}
 	for off := 0; off < len(p); {
 		if s.skip > 0 {
 			k := min(s.skip, len(p)-off)
 			s.skip -= k
 			off += k
-			if s.skip == 0 && s.headerStream != 0 && !s.inHeaderBlock {
-				id := s.headerStream
-				s.headerStream = 0
-				onHeaderBlock(id)
+			if s.skip == 0 {
+				if s.headerStream != 0 && !s.inHeaderBlock {
+					id := s.headerStream
+					s.headerStream = 0
+					onHeaderBlock(id)
+				}
+				if onBoundary != nil && s.atBoundary() && onBoundary(off) {
+					return
+				}
 			}
 			continue
 		}
@@ -119,7 +147,6 @@ func (s *frameScanner) scanWith(p []byte, fn func(start int, frame []byte), onHe
 		if typ == xhttp2.FramePing && length == len(pingData) && s.n < len(s.buf) {
 			continue
 		}
-		endHeaders := xhttp2.Flags(s.buf[4]).Has(xhttp2.FlagHeadersEndHeaders)
 		if onHeaderBlock != nil {
 			streamID := binary.BigEndian.Uint32(s.buf[5:]) & maxStreamID
 			if s.inHeaderBlock {
@@ -130,18 +157,19 @@ func (s *frameScanner) scanWith(p []byte, fn func(start int, frame []byte), onHe
 				s.headerStream = streamID
 			}
 		}
-		switch typ {
-		case xhttp2.FrameHeaders, xhttp2.FramePushPromise, xhttp2.FrameContinuation:
-			// END_HEADERS is the same flag for all three.
-			s.inHeaderBlock = !endHeaders
-		}
+		s.updateHeaderBlock(typ, xhttp2.Flags(s.buf[4]))
 		fn(off-s.n, s.buf[:s.n])
 		s.skip = length - (s.n - frameHeaderLen)
 		s.n = 0
-		if s.skip == 0 && s.headerStream != 0 && !s.inHeaderBlock {
-			id := s.headerStream
-			s.headerStream = 0
-			onHeaderBlock(id)
+		if s.skip == 0 {
+			if s.headerStream != 0 && !s.inHeaderBlock {
+				id := s.headerStream
+				s.headerStream = 0
+				onHeaderBlock(id)
+			}
+			if onBoundary != nil && s.atBoundary() && onBoundary(off) {
+				return
+			}
 		}
 	}
 }
@@ -172,10 +200,10 @@ func (tc *TrackedConn) headerBlockRead(id uint32) {
 // server may not have processed the frames read with the ACK yet. The reader
 // only reads again once it consumed them, and the HTTP/2 server reads a frame
 // only once it processed the previous one: by then, it has seen every stream
-// the client opened before the ACK. The HTTP/2 server of x/net/http2 before
-// Go 1.27 drops streams it has not seen once its own GOAWAY is queued.
-// Closing once idle, it notes where the PING ACK ends, for Read to inject the
-// GOAWAY there: see closeIdle. The last stream ID is final from then on.
+// the client opened before the ACK.
+// While shutting down or closing once idle, it notes where the PING ACK ends,
+// for Read to inject a client GOAWAY there so the HTTP/2 server stops
+// accepting new streams and writes the authoritative second GOAWAY itself.
 func (tc *TrackedConn) frameRead(start int, frame []byte) {
 	switch xhttp2.FrameType(frame[3]) {
 	case xhttp2.FrameSettings:
@@ -184,7 +212,7 @@ func (tc *TrackedConn) frameRead(start int, frame []byte) {
 		if xhttp2.Flags(frame[4]).Has(xhttp2.FlagPingAck) &&
 			len(frame) == frameHeaderLen+len(pingData) && [8]byte(frame[frameHeaderLen:]) == pingData {
 			tc.ackRead = true
-			if tc.idle.closing.Load() && !tc.injected {
+			if (tc.shuttingDown.Load() || tc.idle.closing.Load()) && !tc.injected {
 				tc.injectAt = start + len(frame)
 				tc.markInjected()
 			}
@@ -192,74 +220,102 @@ func (tc *TrackedConn) frameRead(start int, frame []byte) {
 	}
 }
 
-// frameWrite handles an HTTP/2 frame about to be written from b, the first
-// of which starts the server's connection preface.
-// A GOAWAY frame of the server's own takes the place of the second GOAWAY,
-// whether shutting down or not: the server may start its own shutdown first.
-// So it sets where Write splits to write the first GOAWAY ahead of it.
-// Once the second GOAWAY is sent, a graceful GOAWAY of the server's own with
-// no lower last stream ID only repeats it, so Write drops it, if b holds all
-// of it: the HTTP/2 server of x/net/http2 before Go 1.27 sends one on
-// shutdown. A lower one overrides ours: if our second GOAWAY is still queued
-// in pending, it is dropped so only the server's lower GOAWAY is written;
-// otherwise the server's lower GOAWAY is written and sentLastStreamID is
-// lowered to match.
-// Note: only thread-safe if tc.wmu is held.
-func (tc *TrackedConn) frameWrite(b []byte, start int, frame []byte) {
-	tc.prefaceSent = true
-	if xhttp2.FrameType(frame[3]) != xhttp2.FrameGoAway || tc.split >= 0 {
-		return
+// boundaryRead is called by frameScanner.scanWith at every frame boundary
+// inside p. It stops scanning when clientGoAway should be injected at off:
+// either right after the PING ACK that frameRead just saw, or at the first
+// frame boundary once injectWanted is set and the client's SETTINGS was read.
+func (tc *TrackedConn) boundaryRead(off int) bool {
+	if tc.injectAt >= 0 {
+		return true
 	}
-	if tc.goAway == goAwaySecond {
-		length := int(frame[0])<<16 | int(frame[1])<<8 | int(frame[2])
-		end := start + frameHeaderLen + length
-		if payload := start + frameHeaderLen; start >= 0 && length >= 8 && end <= len(b) {
-			serverLast := binary.BigEndian.Uint32(b[payload:]) & maxStreamID
-			errCode := xhttp2.ErrCode(binary.BigEndian.Uint32(b[payload+4:]))
-			if errCode == xhttp2.ErrCodeNo {
-				if serverLast >= tc.sentLastStreamID {
-					tc.split = start
-					tc.swallow = end - start
-					return
-				}
-				tc.sentLastStreamID = serverLast
-			}
-			if tc.pendingSecond {
-				tc.pending = tc.pending[:len(tc.pending)-goAwayFrameLen]
-				tc.pendingSecond = false
-				tc.split = start
-			}
-		} else if tc.pendingSecond {
-			tc.pending = nil
-			tc.pendingSecond = false
-		}
-		return
+	if tc.idle.inject.Load() == injectWanted && tc.sawSettings {
+		tc.injectAt = off
+		tc.markInjected()
+		return true
 	}
-	if start < 0 {
-		// Started in an earlier Write: nothing can go ahead of it.
-		tc.pending = nil
-	} else {
-		tc.split = start
-		tc.pending = append(tc.pending, tc.goAwayFramesLocked(goAwayFirst)...)
-	}
-	tc.goAway = goAwaySecond
-	tc.sentLastStreamID = maxStreamID // the server's own: none of its GOAWAYs to drop
+	return false
 }
 
-// drain runs the two-phase graceful shutdown of RFC 9113 §6.8: a GOAWAY with
-// last stream ID 2^31-1 and a PING, then, once the client acknowledges the
-// PING, a GOAWAY with the last stream ID read by then.
+// finishServerGoAwayLocked reconciles a server GOAWAY frame whose first
+// goAwayFrameLen bytes are buffered in tc.wbuf, writes or drops it, and
+// returns the bytes from the current Write call accounted for (at most
+// goAwayFrameLen-prev).
+//
+// A GOAWAY frame of the server's own takes the place of the second GOAWAY,
+// whether shutting down or not: the server may start its own shutdown first.
+// Once a second GOAWAY is already on the wire, a graceful server GOAWAY with
+// no lower lastStreamID is dropped (including any debug data), a lower one
+// passes through and lowers sentLastStreamID, and an error GOAWAY passes
+// through with its lastStreamID clamped so it never rises (RFC 9113 §6.8). If
+// our own second GOAWAY is still queued in pending, it is replaced by the
+// server's authoritative GOAWAY while preserving any queued first GOAWAY and
+// PING ahead of it.
+// Note: only thread-safe if tc.wmu is held.
+func (tc *TrackedConn) finishServerGoAwayLocked(prev int) (int, error) {
+	tc.wn = 0
+	tc.wgoAway = false
+
+	length := int(tc.wbuf[0])<<16 | int(tc.wbuf[1])<<8 | int(tc.wbuf[2])
+	serverLast := binary.BigEndian.Uint32(tc.wbuf[frameHeaderLen:]) & maxStreamID
+	errCode := xhttp2.ErrCode(binary.BigEndian.Uint32(tc.wbuf[frameHeaderLen+4:]))
+	debugLen := length - 8
+	tc.wscan.skip = debugLen
+	curBytes := goAwayFrameLen - prev
+
+	if tc.goAway < goAwaySecond {
+		tc.pending = append(tc.pending, tc.goAwayFramesLocked(goAwayFirst)...)
+		tc.goAway = goAwaySecond
+		tc.sentLastStreamID = serverLast
+	} else if tc.pendingSecond {
+		tc.pending = tc.pending[:len(tc.pending)-goAwayFrameLen]
+		tc.pendingSecond = false
+		tc.sentLastStreamID = serverLast
+	} else if errCode == xhttp2.ErrCodeNo {
+		if serverLast >= tc.sentLastStreamID {
+			tc.wdrop = debugLen
+			return curBytes, nil
+		}
+		tc.sentLastStreamID = serverLast
+	} else if serverLast > tc.sentLastStreamID {
+		binary.BigEndian.PutUint32(tc.wbuf[frameHeaderLen:], tc.sentLastStreamID)
+	} else {
+		tc.sentLastStreamID = serverLast
+	}
+
+	if err := tc.flushLocked(); err != nil {
+		return 0, err
+	}
+	m, err := tc.conn.Write(tc.wbuf[:goAwayFrameLen])
+	if err != nil {
+		return max(0, m-prev), err
+	}
+	return curBytes, nil
+}
+
+// drain runs the first phase of the two-phase graceful shutdown of
+// RFC 9113 §6.8: a GOAWAY with last stream ID 2^31-1 and a PING, then, once
+// the client acknowledges the PING or pingAckTimeout elapses, asks the reader
+// to inject a client GOAWAY so the HTTP/2 server stops admitting new streams
+// and writes the authoritative second GOAWAY itself.
 func (tc *TrackedConn) drain() {
 	if tc.advance(goAwayFirst) != nil {
 		return
 	}
+	pingTimer := time.NewTimer(pingAckTimeout)
 	select {
 	case <-tc.pingAcked:
-	case <-tc.closed:
+		pingTimer.Stop()
+	case <-tc.idle.injected:
+		pingTimer.Stop()
 		return
-	case <-time.After(pingAckTimeout):
+	case <-tc.closed:
+		pingTimer.Stop()
+		return
+	case <-pingTimer.C:
 	}
-	_ = tc.advance(goAwaySecond)
+	if tc.idle.inject.CompareAndSwap(injectNone, injectWanted) {
+		tc.wakeReader()
+	}
 }
 
 // advance writes the GOAWAY frames that move tc's shutdown to target.
@@ -270,14 +326,18 @@ func (tc *TrackedConn) advance(target goAwayState) error {
 }
 
 // writeOwedFrames writes the GOAWAY frames tc still owes, so that both are
-// sent before it closes. It does not wait on a write in progress.
-func (tc *TrackedConn) writeOwedFrames() {
+// sent before it closes. It does not wait on a write in progress, and reports
+// whether it acquired the write lock.
+func (tc *TrackedConn) writeOwedFrames() bool {
 	if !tc.wmu.TryLock() {
-		return
+		return false
 	}
 	defer tc.wmu.Unlock()
-	_ = tc.conn.SetWriteDeadline(time.Now().Add(closeWriteTimeout))
-	_ = tc.writeLocked(tc.goAwayFramesLocked(goAwaySecond))
+	if tc.goAway < goAwaySecond || len(tc.pending) > 0 {
+		_ = tc.conn.SetWriteDeadline(time.Now().Add(closeWriteTimeout))
+		_ = tc.writeLocked(tc.goAwayFramesLocked(goAwaySecond))
+	}
+	return true
 }
 
 // goAwayFramesLocked moves tc's shutdown to target, and returns the frames
@@ -303,11 +363,12 @@ func (tc *TrackedConn) goAwayFramesLocked(target goAwayState) []byte {
 }
 
 // atBoundaryLocked reports whether frames can be written now: between two
-// frames outside a header block, once the server started its connection
-// preface, as its SETTINGS frame MUST come first (RFC 9113 §3.4).
+// frames outside a header block, with no partial header or GOAWAY buffered,
+// once the server started its connection preface, as its SETTINGS frame MUST
+// come first (RFC 9113 §3.4).
 // Note: only thread-safe if tc.wmu is held.
 func (tc *TrackedConn) atBoundaryLocked() bool {
-	return tc.prefaceSent && tc.wscan.atBoundary()
+	return tc.prefaceSent && tc.wn == 0 && tc.wscan.atBoundary()
 }
 
 // writeLocked writes frames now if between two frames, or at the next frame

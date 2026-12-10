@@ -239,11 +239,15 @@ func IdleTimeout(timeout time.Duration) InboundOption {
 }
 
 // HTTP2IdleCloseTimeout returns an InboundOption that bounds how long a
-// graceful idle close of a prior-knowledge h2c connection waits after sending
-// the first GOAWAY when the client neither acknowledges the PING nor reaches a
-// frame boundary (for example, it opens a stream after the first GOAWAY and
-// stalls inside a DATA frame). Once timeout elapses, the inbound writes the
-// second GOAWAY and closes the connection even if a stream is still open.
+// graceful idle close of a prior-knowledge h2c connection waits to hand off
+// shutdown to the HTTP/2 server (including writing the first GOAWAY and
+// waiting for the PING ACK or a frame boundary). Once timeout elapses without
+// a handoff (for example, the client stalls inside a frame, sends a single
+// very large frame slower than timeout without acknowledging the PING, or
+// stops reading so the socket writer blocks), the inbound stops reading, makes
+// a best-effort time-bounded write of any owed GOAWAY frames, and closes the
+// connection even if a stream is still open. In a hard close, the final GOAWAY
+// may not reach a peer that has stopped reading.
 //
 // Only applies when the HTTP/2 shutdown helper is enabled and IdleTimeout (or
 // ReadTimeout) is positive. Non-positive values use the default of 5 seconds.

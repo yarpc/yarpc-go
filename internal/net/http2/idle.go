@@ -24,8 +24,10 @@ package http2
 
 import (
 	"errors"
+	"net"
 	"net/http"
 	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -54,20 +56,23 @@ var (
 	aLongTimeAgo = time.Unix(1, 0)
 )
 
-// idleState is the state of a [TrackedConn] closing once idle.
+// idleState is the state of a [TrackedConn] closing once idle or injecting a
+// client GOAWAY during shutdown.
 type idleState struct {
-	timer    *time.Timer   // fires once idle for the idle timeout; set once tracked, under lmu
-	active   atomic.Bool   // the HTTP/2 server has open streams, as it last reported
-	closing  atomic.Bool   // closeIdle started
-	inject   atomic.Int32  // injectNone, then injectWanted, then injectDone
-	injected chan struct{} // closed once the reader injected the GOAWAY
+	timer      *time.Timer   // fires once idle for the idle timeout; set once tracked, under lmu
+	deadline   time.Time     // when the current idle period expires; set under lmu
+	active     atomic.Bool   // the HTTP/2 server has open streams, as it last reported
+	closing    atomic.Bool   // closeIdle started
+	inject     atomic.Int32  // injectNone, then injectWanted, then injectDone
+	injected   chan struct{} // closed once the reader delivered the injected GOAWAY
+	injectOnce sync.Once     // closes injected
+	abortOnce  sync.Once     // runs abortIdle at most once
 }
 
 // setUpIdleClose readies tc to close once idle for its idle timeout, once
 // the HTTP/2 server reports the connection idle: see ConnState.
 // Note: only thread-safe if tc.lmu is held, while tracking tc.
 func (tc *TrackedConn) setUpIdleClose() {
-	tc.idle.injected = make(chan struct{})
 	tc.idle.timer = time.AfterFunc(tc.idleTimeout, tc.closeIdle)
 	tc.idle.timer.Stop()
 }
@@ -92,16 +97,18 @@ func (tc *TrackedConn) ConnState(state http.ConnState) {
 	}
 	switch state {
 	case http.StateActive:
-		tc.idle.active.Store(true)
 		tc.lmu.Lock()
+		tc.idle.active.Store(true)
+		tc.idle.deadline = time.Time{}
 		if tc.idle.timer != nil {
 			tc.idle.timer.Stop()
 		}
 		tc.lmu.Unlock()
 	case http.StateIdle:
-		tc.idle.active.Store(false)
 		tc.lmu.Lock()
+		tc.idle.active.Store(false)
 		if tc.idle.timer != nil && !tc.isClosed() && !tc.idle.closing.Load() {
+			tc.idle.deadline = time.Now().Add(tc.idleTimeout)
 			tc.idle.timer.Reset(tc.idleTimeout)
 		}
 		tc.lmu.Unlock()
@@ -118,41 +125,47 @@ func (tc *TrackedConn) ConnState(state http.ConnState) {
 // GOAWAY into what it reads, right after the PING ACK, as if the client sent
 // it: the HTTP/2 server then shuts the connection down gracefully, as it does
 // once idle itself. It writes a GOAWAY with the last stream it read, which
-// takes the place of the second GOAWAY (see frameWrite), serves the streams
-// left, and closes the connection.
+// takes the place of the second GOAWAY (see finishServerGoAwayLocked), serves
+// the streams left, and closes the connection.
 //
 // If the PING ACK does not come in time, the reader injects the GOAWAY at
 // the next frame boundary, which it wakes up for. If it never gets to one,
-// with no stream open, tc writes the second GOAWAY itself, and closes; even
-// with a stream open, the wait after the first GOAWAY is bounded by
-// idleCloseTimeout (defaulting to defaultIdleCloseTimeout).
+// with no stream open, tc stops reading, makes a best-effort write of the
+// second GOAWAY, and closes; even with a stream open or a blocked socket
+// writer, the wait is bounded by idleCloseTimeout (defaulting to
+// defaultIdleCloseTimeout).
 func (tc *TrackedConn) closeIdle() {
-	if tc.idle.active.Load() || !tc.idle.closing.CompareAndSwap(false, true) {
+	tc.lmu.Lock()
+	proceed := !tc.idle.active.Load() && !tc.isClosed() &&
+		(tc.idle.deadline.IsZero() || !time.Now().Before(tc.idle.deadline)) &&
+		tc.idle.closing.CompareAndSwap(false, true)
+	tc.lmu.Unlock()
+	if !proceed {
 		return
 	}
-	if tc.advance(goAwayFirst) != nil {
-		return
-	}
+
 	idleCloseTimeout := tc.idleCloseTimeout
 	if idleCloseTimeout <= 0 {
 		idleCloseTimeout = defaultIdleCloseTimeout
 	}
-	deadline := time.NewTimer(idleCloseTimeout)
-	defer deadline.Stop()
+	// Start the watchdog before writing the first GOAWAY so a blocked socket
+	// writer cannot delay closure past idleCloseTimeout.
+	watchdog := time.AfterFunc(idleCloseTimeout, tc.abortIdle)
+	defer watchdog.Stop()
+
+	if tc.advance(goAwayFirst) != nil {
+		return
+	}
 
 	pingTimer := time.NewTimer(pingAckTimeout)
 	select {
-	case <-tc.pingAcked:
+	case <-tc.idle.injected:
 		pingTimer.Stop()
+		return
 	case <-tc.closed:
 		pingTimer.Stop()
 		return
 	case <-pingTimer.C:
-	case <-deadline.C:
-		pingTimer.Stop()
-		_ = tc.advance(goAwaySecond)
-		_ = tc.Close()
-		return
 	}
 
 	// Unless injected right after the PING ACK already.
@@ -167,19 +180,11 @@ func (tc *TrackedConn) closeIdle() {
 			return
 		case <-tc.closed:
 			return
-		case <-deadline.C:
-			// Even with a stream open, bound how long an idle-closing
-			// connection waits for a client that neither acknowledged the
-			// PING nor completed its frame.
-			_ = tc.advance(goAwaySecond)
-			_ = tc.Close()
-			return
 		case <-ticker.C:
 			if !tc.idle.active.Load() {
 				// The client stopped in the middle of a frame, with no stream
 				// open: no need to wait for the end of it.
-				_ = tc.advance(goAwaySecond)
-				_ = tc.Close()
+				tc.abortIdle()
 				return
 			}
 			tc.wakeReader()
@@ -187,21 +192,60 @@ func (tc *TrackedConn) closeIdle() {
 	}
 }
 
+// abortIdle force-closes tc when idle closing cannot hand off to the HTTP/2
+// server via an injected GOAWAY in time. It stops the reader first so
+// lastStreamID cannot lag any frame delivered to the server, makes a
+// best-effort time-bounded write of owed GOAWAY frames (interrupting a stuck
+// writer if the write lock is busy), and always closes tc.
+func (tc *TrackedConn) abortIdle() {
+	tc.idle.abortOnce.Do(func() {
+		tc.rmu.Lock()
+		select {
+		case <-tc.idle.injected:
+			tc.rmu.Unlock()
+			return
+		default:
+		}
+		tc.readStopped.Store(true)
+		tc.rmu.Unlock()
+
+		if !tc.writeOwedFrames() {
+			_ = tc.conn.SetWriteDeadline(aLongTimeAgo)
+		}
+		_ = tc.Close()
+	})
+}
+
+// readInjectedLocked returns any injected bytes or net.ErrClosed if reading
+// was stopped, avoiding rmu on the common path when nothing is pending.
+func (tc *TrackedConn) readInjectedLocked(b []byte) (int, bool, error) {
+	if len(tc.injecting) == 0 && len(tc.held) == 0 &&
+		tc.idle.inject.Load() != injectWanted && !tc.readStopped.Load() {
+		return 0, false, nil
+	}
+	tc.rmu.Lock()
+	defer tc.rmu.Unlock()
+	if tc.readStopped.Load() {
+		return 0, true, net.ErrClosed
+	}
+	n, ok := tc.readInjected(b)
+	return n, ok, nil
+}
+
 // readInjected reads what the reader must read before reading the
 // connection again, if anything: the injected GOAWAY, then what was read
-// after the PING ACK that it follows. If closeIdle wants the GOAWAY injected
-// at the next frame boundary, and this is one, it injects it.
+// after the injection boundary. If shutdown or idle close wants the GOAWAY
+// injected at the next frame boundary, and this is one, it injects it.
+// Note: only thread-safe if tc.rmu is held.
 func (tc *TrackedConn) readInjected(b []byte) (int, bool) {
-	if tc.idle.injected == nil {
-		return 0, false // not closing once idle
-	}
 	switch {
 	case len(tc.injecting) > 0:
+		tc.deliverInjected()
 		n := copy(b, tc.injecting)
 		tc.injecting = tc.injecting[n:]
 		return n, true
 	case len(tc.held) > 0:
-		n := copy(b, tc.held) // scanned with the PING ACK already
+		n := copy(b, tc.held)
 		if tc.held = tc.held[n:]; len(tc.held) == 0 {
 			tc.held = nil
 		}
@@ -214,11 +258,24 @@ func (tc *TrackedConn) readInjected(b []byte) (int, bool) {
 			return 0, false
 		}
 		tc.markInjected()
-		n := copy(b, clientGoAway)
-		tc.injecting = clientGoAway[n:]
-		return n, true
+		return tc.startInjecting(b), true
 	}
 	return 0, false
+}
+
+// startInjecting copies the start of clientGoAway into b, queues any
+// remaining bytes in tc.injecting, and signals delivery.
+func (tc *TrackedConn) startInjecting(b []byte) int {
+	tc.deliverInjected()
+	n := copy(b, clientGoAway)
+	tc.injecting = clientGoAway[n:]
+	return n
+}
+
+// deliverInjected closes tc.idle.injected once the first bytes of the
+// injected GOAWAY are handed to the HTTP/2 server.
+func (tc *TrackedConn) deliverInjected() {
+	tc.idle.injectOnce.Do(func() { close(tc.idle.injected) })
 }
 
 // markInjected notes that the reader injected the GOAWAY, or is about to,
@@ -228,7 +285,6 @@ func (tc *TrackedConn) readInjected(b []byte) (int, bool) {
 func (tc *TrackedConn) markInjected() {
 	tc.injected = true
 	tc.idle.inject.Store(injectDone)
-	close(tc.idle.injected)
 	tc.unwake()
 }
 

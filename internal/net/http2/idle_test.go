@@ -343,6 +343,21 @@ func TestTrackedConnIdleClose(t *testing.T) {
 		assert.Zero(t, res.n)
 	})
 
+	t.Run("abortIdle is a no-op once GOAWAY was delivered", func(t *testing.T) {
+		t.Parallel()
+		p := newIdlePipe(t, noIdleTimeout, headersFrame(1))
+		done := startCloseIdle(p.tc)
+		assert.Equal(t, uint32(maxStreamID), p.readGoAway(t))
+		p.readPing(t)
+		p.send(t, pingAck)
+		p.awaitServed(t, settingsFrame(), headersFrame(1), pingAck, clientGoAway)
+		awaitDone(t, done, "must be done once GOAWAY is delivered")
+
+		p.tc.abortIdle()
+		assert.False(t, p.tc.isClosed(), "abortIdle must not close a connection that already handed off to x/net")
+		assert.False(t, p.tc.readStopped.Load(), "abortIdle must not stop reading once GOAWAY was delivered")
+	})
+
 	t.Run("client acknowledges", func(t *testing.T) {
 		t.Parallel()
 		p := newIdlePipe(t, noIdleTimeout, headersFrame(1))
@@ -695,15 +710,17 @@ func TestTrackedConnIdleClose(t *testing.T) {
 		startDrain(t, p.tc)
 		p.send(t, headersFrame(3), pingAck)
 		p.awaitServed(t, settingsFrame(), headersFrame(1), headersFrame(3), pingAck, clientGoAway)
-		assert.Equal(t, uint32(3), p.readGoAway(t), "the shutdown must send the second GOAWAY")
 		awaitDone(t, done, "must be done once the GOAWAY is injected")
 
-		// The GOAWAY of the HTTP/2 server only repeats it.
+		// The HTTP/2 server writes the authoritative second GOAWAY; a repeat is dropped.
 		settingsAck := rawFrame(xhttp2.FrameSettings, xhttp2.FlagSettingsAck, 0, nil)
-		go func() { _, _ = p.tc.Write(bytes.Join([][]byte{goAwayFrame(3), settingsAck}, nil)) }()
+		go func() {
+			_, _ = p.tc.Write(bytes.Join([][]byte{goAwayFrame(3), goAwayFrame(3), settingsAck}, nil))
+		}()
+		assert.Equal(t, uint32(3), p.readGoAway(t), "the HTTP/2 server must write the second GOAWAY")
 		f, err := p.fr.ReadFrame()
 		require.NoError(t, err)
-		assert.IsType(t, &xhttp2.SettingsFrame{}, f, "must drop the GOAWAY of the HTTP/2 server")
+		assert.IsType(t, &xhttp2.SettingsFrame{}, f, "must drop the repeated GOAWAY of the HTTP/2 server")
 	})
 
 	t.Run("idle after the first phase of a shutdown", func(t *testing.T) {
@@ -714,13 +731,13 @@ func TestTrackedConnIdleClose(t *testing.T) {
 		assert.Equal(t, uint32(maxStreamID), p.readGoAway(t))
 		p.readPing(t)
 		p.send(t, pingAck)
-		assert.Equal(t, uint32(1), p.readGoAway(t))
-
-		// The HTTP/2 server still serves the connection: closing it once idle
-		// takes the GOAWAY injected after the ACK read already.
-		done := startCloseIdle(p.tc)
 		p.awaitServed(t, settingsFrame(), headersFrame(1), pingAck, clientGoAway)
-		awaitDone(t, done, "must be done once the GOAWAY is injected")
+
+		// The shutdown already injected clientGoAway: closeIdle completes at once
+		// without injecting a second GOAWAY.
+		done := startCloseIdle(p.tc)
+		awaitDone(t, done, "must be done once the GOAWAY was already injected")
+		p.awaitServed(t, settingsFrame(), headersFrame(1), pingAck, clientGoAway)
 	})
 
 	t.Run("not closing once idle", func(t *testing.T) {
@@ -935,7 +952,60 @@ func TestTrackedConnIdleCloseShortReads(t *testing.T) {
 			assert.Equal(t, uint32(3), lastStreamID(tc),
 				"stream 3 completed before the injected GOAWAY; stream 5 arrived after")
 		})
+
+		t.Run("injectWanted set concurrently while Read returns partial frame at boundary", func(t *testing.T) {
+			data3 := rawFrame(xhttp2.FrameData, 0, 3, bytes.Repeat([]byte("d"), 20))
+			prefix := bytes.Join([][]byte{
+				[]byte(xhttp2.ClientPreface),
+				settingsFrame(),
+				headersFrame(1),
+			}, nil)
+			var tc *TrackedConn
+			conn := &hookReadConn{
+				fakeConn: fakeConn{reads: [][]byte{prefix, data3[:frameHeaderLen+3], data3[frameHeaderLen+3:]}},
+				onRead: func(call int) {
+					if call == 2 {
+						tc.idle.inject.Store(injectWanted)
+					}
+				},
+			}
+			tc = newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+			tc.idleTimeout = noIdleTimeout
+
+			buf := make([]byte, 4096)
+			n, err := tc.Read(buf)
+			require.NoError(t, err)
+			got := append([]byte(nil), buf[:n]...)
+			require.Equal(t, prefix, got)
+			require.True(t, tc.rscan.atBoundary())
+
+			for {
+				n, err := tc.Read(buf)
+				got = append(got, buf[:n]...)
+				if err != nil {
+					require.ErrorIs(t, err, io.EOF)
+					break
+				}
+			}
+			want := bytes.Join([][]byte{prefix, clientGoAway, data3}, nil)
+			assert.Equal(t, want, got, "must inject GOAWAY before partial frame when injectWanted raced with Read")
+			assert.True(t, isClosed(tc.idle.injected))
+		})
 	})
+}
+
+type hookReadConn struct {
+	fakeConn
+	readCalls int
+	onRead    func(call int)
+}
+
+func (c *hookReadConn) Read(b []byte) (int, error) {
+	c.readCalls++
+	if c.onRead != nil {
+		c.onRead(c.readCalls)
+	}
+	return c.fakeConn.Read(b)
 }
 
 // blockingWriteConn is a [net.Conn] whose Write blocks once armed until either
