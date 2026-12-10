@@ -213,11 +213,13 @@ func (h *gracefulShutdownHelper) shutdownLocked(tc *TrackedConn) {
 	}
 	go func() {
 		defer h.wg.Done()
-		tc.drain()
+		written := tc.drain()
 		if waited {
 			h.firstPhaseOver()
 		}
 		<-tc.done()
+		// Closing tc ends any write of the first GOAWAY still in progress.
+		<-written
 	}()
 }
 
@@ -272,10 +274,11 @@ func (h *gracefulShutdownHelper) ShutdownCallback() {
 // IsShutdownReady implements the [ShutdownHelper] interface for [gracefulShutdownHelper].
 // Once BeginShutdown was invoked, it blocks until the first phase is over on
 // every connection shutting down: the client acknowledged the PING sent with
-// the first GOAWAY, or did not in time, or the connection closed. That
-// includes connections accepted before the listeners closed, that only send
-// their preface while it waits: there are finitely many. It returns false if
-// ctx ends first.
+// the first GOAWAY, or did not in time, or the connection closed: at most
+// twice pingAckTimeout per connection, all in parallel (see
+// [TrackedConn.drain]). That includes connections accepted before the
+// listeners closed, that only send their preface while it waits: there are
+// finitely many. It returns false if ctx ends first.
 func (h *gracefulShutdownHelper) IsShutdownReady(ctx context.Context) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()

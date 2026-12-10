@@ -66,6 +66,7 @@ type TrackedConn struct {
 	sawSettings bool   // the client's SETTINGS frame, its first, was read
 	injected    bool   // the GOAWAY was injected: lastStreamID is final
 	injectAt    int    // offset in p where the GOAWAY is injected, or -1
+	ackSeen     bool   // the PING ACK was read: the GOAWAY is injected at the last frame boundary of that Read
 	injecting   []byte // what is left to read of the injected GOAWAY
 	held        []byte // what was read after the injection boundary, to read after the injected GOAWAY
 	heldErr     error  // read error accompanying an injection boundary, returned once held drains
@@ -74,7 +75,7 @@ type TrackedConn struct {
 	untrack        func()
 	tracked        atomic.Bool
 	firstFlushed   atomic.Bool   // the first GOAWAY + PING was written to conn
-	firstFlushWait chan struct{} // lazily allocated if closeIdle waits for a queued first GOAWAY to flush
+	firstFlushWait chan struct{} // lazily allocated if closeIdle or drain waits for a queued first GOAWAY to flush
 
 	idMu         sync.Mutex // protects lastStreamID
 	lastStreamID uint32     // highest stream ID the client opened
@@ -238,6 +239,8 @@ func (tc *TrackedConn) Read(b []byte) (n int, err error) {
 		tc.injectAt = -1
 		tc.rscan.scanWith(p, tc.frameRead, tc.headerBlockRead, tc.boundaryRead)
 		if tc.injectAt >= 0 {
+			// Only now: header blocks read up to injectAt count in lastStreamID.
+			tc.markInjected()
 			end := n - len(p) + tc.injectAt
 			tc.injectAt = -1
 			tc.heldErr = err
@@ -266,6 +269,8 @@ func (tc *TrackedConn) Write(b []byte) (n int, err error) {
 	}
 
 	tc.wmu.Lock()
+	// With at most 15 returns in Write, the compiler open-codes this defer,
+	// sparing every Write a deferred call through the runtime.
 	defer tc.wmu.Unlock()
 
 	if tc.wpartialPending || (len(tc.pending) > 0 && !tc.pendingSecond && tc.atBoundaryLocked()) {
@@ -297,7 +302,7 @@ func (tc *TrackedConn) Write(b []byte) (n int, err error) {
 			passthru = off
 			if tc.wn < goAwayFrameLen {
 				n += k
-				return n, nil
+				break // the rest of b was buffered: nothing left to write
 			}
 			m, werr := tc.finishServerGoAwayLocked(prev)
 			n += m
@@ -315,7 +320,7 @@ func (tc *TrackedConn) Write(b []byte) (n int, err error) {
 			passthru = off
 			if tc.wn < frameHeaderLen {
 				n += k
-				return n, nil
+				break // the rest of b was buffered: nothing left to write
 			}
 			length := int(tc.wbuf[0])<<16 | int(tc.wbuf[1])<<8 | int(tc.wbuf[2])
 			typ := xhttp2.FrameType(tc.wbuf[3])
@@ -348,6 +353,24 @@ func (tc *TrackedConn) Write(b []byte) (n int, err error) {
 			}
 			savedSkip, savedInHeaderBlock, savedPrefaceSent = tc.wscan.skip, tc.wscan.inHeaderBlock, tc.prefaceSent
 			continue
+		}
+
+		// The first GOAWAY and PING may be queued while the HTTP/2 server
+		// streams frames in chunks that each start and end within a frame:
+		// write them at the first frame boundary in between.
+		if len(tc.pending) > 0 && !tc.pendingSecond && tc.atBoundaryLocked() {
+			if off > passthru {
+				m, werr := tc.writePassthruLocked(b[passthru:off], savedSkip, savedInHeaderBlock, savedPrefaceSent)
+				n += m
+				if werr != nil {
+					return n, werr
+				}
+				passthru = off
+				savedSkip, savedInHeaderBlock, savedPrefaceSent = tc.wscan.skip, tc.wscan.inHeaderBlock, tc.prefaceSent
+			}
+			if werr := tc.flushLocked(); werr != nil {
+				return n, werr
+			}
 		}
 
 		if len(b)-off < frameHeaderLen {

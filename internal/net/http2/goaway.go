@@ -25,6 +25,7 @@ package http2
 import (
 	"bytes"
 	"encoding/binary"
+	"net"
 	"os"
 	"time"
 
@@ -37,7 +38,9 @@ const (
 	maxStreamID    = 1<<31 - 1
 
 	// pingAckTimeout bounds how long the second GOAWAY waits for the client
-	// to acknowledge the PING sent with the first one.
+	// to acknowledge the PING sent with the first one, once written, and how
+	// long shutting down waits for them to be written, before the HTTP/2
+	// server takes over either way.
 	pingAckTimeout = time.Second
 
 	// closeWriteTimeout bounds writing the GOAWAY frames still owed on Close.
@@ -195,17 +198,18 @@ func (tc *TrackedConn) headerBlockRead(id uint32) {
 }
 
 // frameRead handles a client HTTP/2 frame header (and payload for PING) read
-// at start in what Read read.
+// in what Read read.
 // It notes the client's SETTINGS and the PING ACK, which the next Read
 // signals: the reader may read ahead, as a [bufio.Reader] does, so the HTTP/2
 // server may not have processed the frames read with the ACK yet. The reader
 // only reads again once it consumed them, and the HTTP/2 server reads a frame
 // only once it processed the previous one: by then, it has seen every stream
 // the client opened before the ACK.
-// While shutting down or closing once idle, it notes where the PING ACK ends,
-// for Read to inject a client GOAWAY there so the HTTP/2 server stops
-// accepting new streams and writes the authoritative second GOAWAY itself.
-func (tc *TrackedConn) frameRead(start int, frame []byte) {
+// While shutting down or closing once idle, it notes the PING ACK, for Read
+// to inject a client GOAWAY at the last frame boundary of what it read, so
+// the HTTP/2 server stops accepting new streams and writes the authoritative
+// second GOAWAY itself: see boundaryRead.
+func (tc *TrackedConn) frameRead(_ int, frame []byte) {
 	switch xhttp2.FrameType(frame[3]) {
 	case xhttp2.FrameSettings:
 		tc.sawSettings = true
@@ -215,24 +219,30 @@ func (tc *TrackedConn) frameRead(start int, frame []byte) {
 			len(frame) == frameHeaderLen+len(pingData) && [8]byte(frame[frameHeaderLen:]) == pingData {
 			tc.ackRead = true
 			if !tc.injected {
-				tc.injectAt = start + len(frame)
-				tc.markInjected()
+				tc.ackSeen = true
 			}
 		}
 	}
 }
 
 // boundaryRead is called by frameScanner.scanWith at every frame boundary
-// inside p. It stops scanning when clientGoAway should be injected at off:
-// either right after the PING ACK that frameRead just saw, or at the first
-// frame boundary once injectWanted is set and the client's SETTINGS was read.
+// inside p, for Read to inject clientGoAway at the one it notes in injectAt.
+// Once frameRead saw the PING ACK, that is the last one in p, so that the
+// HTTP/2 server also serves the streams that the client opened as it sent
+// the ACK, such as one whose stream ID it took before it read the first
+// GOAWAY, but whose HEADERS it wrote after the ACK: what Read read is all
+// there, and waiting for more would delay the HTTP/2 server's own shutdown.
+// Such HEADERS read later are left out of the second GOAWAY: the stream was
+// not processed, so the client can retry it safely (RFC 9113 §6.8).
+// Otherwise, it is the first one once injectWanted is set and the client's
+// SETTINGS was read, at which it stops scanning.
 func (tc *TrackedConn) boundaryRead(off int) bool {
-	if tc.injectAt >= 0 {
-		return true
+	if tc.ackSeen {
+		tc.injectAt = off
+		return false
 	}
 	if tc.idle.inject.Load() == injectWanted && tc.sawSettings {
 		tc.injectAt = off
-		tc.markInjected()
 		return true
 	}
 	return false
@@ -381,44 +391,100 @@ func (tc *TrackedConn) finishServerGoAwayLocked(prev int) (int, error) {
 	return curBytes, err
 }
 
+// closedChan is a closed channel, for waits that are already over.
+var closedChan = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
 // drain runs the first phase of the two-phase graceful shutdown of
 // RFC 9113 §6.8: a GOAWAY with last stream ID 2^31-1 and a PING, then, once
-// the client acknowledges the PING or pingAckTimeout elapses, asks the reader
-// to inject a client GOAWAY so the HTTP/2 server stops admitting new streams
-// and writes the authoritative second GOAWAY itself.
-func (tc *TrackedConn) drain() {
-	pingTimer := time.NewTimer(pingAckTimeout)
-	defer pingTimer.Stop()
+// the client acknowledges the PING or pingAckTimeout elapses after they were
+// written, asks the reader to inject a client GOAWAY so the HTTP/2 server
+// stops admitting new streams and writes the authoritative second GOAWAY
+// itself. It also waits at most pingAckTimeout for them to be written, then
+// asks the reader to inject the client GOAWAY right away, and leaves a write
+// still stalled to Close: drain returns within twice pingAckTimeout.
+//
+// The first phase is over once the reader injected a client GOAWAY, as
+// closing once idle does, or once tc is closed; and right away if the HTTP/2
+// server already wrote a GOAWAY of its own, which took the place of the
+// second one.
+//
+// A goroutine writes the first GOAWAY and PING, which a stalled write may
+// keep running after drain returns. The returned channel is closed once that
+// goroutine is done: once tc is closed, the caller must wait for it, so that
+// nothing writes to the connection after it is closed.
+func (tc *TrackedConn) drain() <-chan struct{} {
+	if isSignaled(tc.idle.injected) || tc.isClosed() {
+		return closedChan
+	}
 
-	advDone := make(chan error, 1)
+	written := make(chan struct{})
+	var over bool
 	go func() {
-		advDone <- tc.advance(goAwayFirst)
+		defer close(written)
+		var err error
+		over, err = tc.advanceFirst()
+		// A write that timed out keeps the frames left pending, to write at
+		// the next frame boundary: only other errors break the connection.
+		if over = over || (err != nil && !os.IsTimeout(err)); !over {
+			tc.awaitFirstGoAwayFlushed()
+		}
 	}()
 
-	select {
-	case err := <-advDone:
-		if err != nil {
-			return
-		}
+	timer := time.NewTimer(pingAckTimeout)
+	defer func() { timer.Stop() }()
+	wrote := (<-chan struct{})(written)
+	for {
 		select {
+		case <-wrote:
+			if over {
+				return written
+			}
+			// The client has pingAckTimeout to acknowledge the PING from now.
+			wrote = nil
+			timer.Stop()
+			timer = time.NewTimer(pingAckTimeout)
 		case <-tc.pingAcked:
+			tc.requestInjection()
+			return written
 		case <-tc.idle.injected:
-			return
+			return written
 		case <-tc.closed:
-			return
-		case <-pingTimer.C:
+			return written
+		case <-timer.C:
+			tc.requestInjection()
+			return written
 		}
-	case <-pingTimer.C:
-	}
-	if tc.idle.inject.CompareAndSwap(injectNone, injectWanted) {
-		tc.wakeReader()
 	}
 }
 
-// advance writes the GOAWAY frames that move tc's shutdown to target.
+// advanceFirst writes the first GOAWAY and PING, or queues them for the next
+// frame boundary, unless tc is closed. It reports whether the first phase is
+// over already: the HTTP/2 server wrote a GOAWAY of its own, which took the
+// place of the second one.
+func (tc *TrackedConn) advanceFirst() (over bool, err error) {
+	tc.wmu.Lock()
+	defer tc.wmu.Unlock()
+	if tc.isClosed() {
+		return false, net.ErrClosed
+	}
+	if tc.goAway >= goAwaySecond {
+		return true, nil
+	}
+	return false, tc.writeLocked(tc.goAwayFramesLocked(goAwayFirst))
+}
+
+// advance writes the GOAWAY frames that move tc's shutdown to target, unless
+// tc is closed.
 func (tc *TrackedConn) advance(target goAwayState) error {
 	tc.wmu.Lock()
 	defer tc.wmu.Unlock()
+	if tc.isClosed() {
+		return net.ErrClosed
+	}
 	return tc.writeLocked(tc.goAwayFramesLocked(target))
 }
 
@@ -510,6 +576,9 @@ func (tc *TrackedConn) flushLocked() error {
 		tc.pendingSecond = false
 		tc.wpartialPending = true
 	} else if !tc.wpartialPending && !os.IsTimeout(err) {
+		// Not a timeout: the connection is broken, and the HTTP/2 server
+		// fails it on its own write error, so the frames are not retried.
+		// What it writes later can only fail too, so nothing is reordered.
 		tc.pending = nil
 		tc.pendingSecond = false
 	}

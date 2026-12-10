@@ -126,8 +126,9 @@ func (tc *TrackedConn) ConnState(state http.ConnState) {
 //
 // The HTTP/2 server must write the second GOAWAY itself, so that it stops
 // serving the streams that the GOAWAY leaves out. So the reader injects a
-// GOAWAY into what it reads, right after the PING ACK, as if the client sent
-// it: the HTTP/2 server then shuts the connection down gracefully, as it does
+// GOAWAY into what it reads, at the last frame boundary of the read with the
+// PING ACK (see boundaryRead), as if the client sent it: the HTTP/2 server
+// then shuts the connection down gracefully, as it does
 // once idle itself. It writes a GOAWAY with the last stream it read, which
 // takes the place of the second GOAWAY (see finishServerGoAwayLocked), serves
 // the streams left, and closes the connection.
@@ -137,7 +138,13 @@ func (tc *TrackedConn) ConnState(state http.ConnState) {
 // with no stream open, tc stops reading, makes a best-effort write of the
 // second GOAWAY, and closes; even with a stream open or a blocked socket
 // writer, the wait is bounded by idleCloseTimeout (defaulting to
-// defaultIdleCloseTimeout).
+// defaultIdleCloseTimeout) until the HTTP/2 server takes over. Once the
+// GOAWAY is injected and the first GOAWAY written, closing is up to the
+// HTTP/2 server, as when it closes once idle itself: its write of the second
+// GOAWAY is then only bounded by its WriteByteTimeout (from
+// golang.org/x/net v0.30.0, if set), or by the shutdown timeout. The first
+// GOAWAY being written, that write only blocks if the client stops reading
+// right in between.
 func (tc *TrackedConn) closeIdle() {
 	tc.lmu.Lock()
 	proceed := !tc.idle.active.Load() && !tc.isClosed() &&
@@ -176,10 +183,7 @@ func (tc *TrackedConn) closeIdle() {
 	case <-pingTimer.C:
 	}
 
-	// Unless injected right after the PING ACK already.
-	if tc.idle.inject.CompareAndSwap(injectNone, injectWanted) {
-		tc.wakeReader()
-	}
+	tc.requestInjection()
 	ticker := time.NewTicker(pingAckTimeout)
 	defer ticker.Stop()
 	for {
@@ -214,7 +218,8 @@ func isSignaled(ch <-chan struct{}) bool {
 }
 
 // abortIdle force-closes tc when idle closing cannot hand off to the HTTP/2
-// server via an injected GOAWAY and flushed first GOAWAY in time. It stops the
+// server via an injected GOAWAY and flushed first GOAWAY in time. Once handed
+// off, it leaves tc to the HTTP/2 server, even while it writes. It stops the
 // reader first so lastStreamID cannot lag any frame delivered to the server,
 // makes a best-effort time-bounded write of owed GOAWAY frames (interrupting a
 // stuck writer if the write lock is busy), and always closes tc.
@@ -312,6 +317,14 @@ func (tc *TrackedConn) markInjected() {
 	tc.injected = true
 	tc.idle.inject.Store(injectDone)
 	tc.unwake()
+}
+
+// requestInjection asks the reader to inject the GOAWAY at the next frame
+// boundary, waking it up, unless it injected it with the PING ACK already.
+func (tc *TrackedConn) requestInjection() {
+	if tc.idle.inject.CompareAndSwap(injectNone, injectWanted) {
+		tc.wakeReader()
+	}
 }
 
 // wakeReader makes a Read waiting on the connection return, so that the
