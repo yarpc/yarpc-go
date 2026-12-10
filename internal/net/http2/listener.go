@@ -42,6 +42,7 @@ func WrapListener(l net.Listener, h ShutdownHelper) net.Listener {
 	tl := newTrackingListener(l, h)
 	if gh, ok := h.(*gracefulShutdownHelper); ok {
 		tl.idleTimeout = gh.idleTimeout
+		tl.idleCloseTimeout = gh.idleCloseTimeout
 	}
 	if lt, ok := h.(listenerTracker); ok {
 		lt.trackListener(tl)
@@ -63,7 +64,8 @@ type TrackingListener struct {
 	listener net.Listener
 	helper   ShutdownHelper
 
-	idleTimeout time.Duration // of the connections it accepts: closing once idle, if > 0
+	idleTimeout      time.Duration // of the connections it accepts: closing once idle, if > 0
+	idleCloseTimeout time.Duration // caps closeIdle fallback wait after the first GOAWAY; <= 0 uses default
 
 	stopped    atomic.Bool   // listener closed by stopAccepting
 	closeOnce  sync.Once     // closes listener
@@ -104,6 +106,7 @@ func (tl *TrackingListener) Accept() (net.Conn, error) {
 	}
 	tc := newTrackedConn(conn, tl.getTrackerFunc()).(*TrackedConn)
 	tc.idleTimeout = tl.idleTimeout
+	tc.idleCloseTimeout = tl.idleCloseTimeout
 	return tc, nil
 }
 

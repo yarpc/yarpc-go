@@ -784,6 +784,25 @@ func TestInboundH2CIdleCloseStalledDataBoundsWait(t *testing.T) {
 		c.readUntilClosed(t)
 	})
 
+	t.Run("HTTP2IdleCloseTimeout", func(t *testing.T) {
+		t.Parallel()
+		const customCap = 2 * time.Second
+		_, _, c := startIdleH2C(t, IdleTimeout(h2cIdleTimeout), HTTP2IdleCloseTimeout(customCap))
+		assert.Equal(t, uint32(math.MaxInt32), c.nextGoAway(t),
+			"first GOAWAY must reserve the whole stream ID space")
+		c.nextPing(t) // held back
+		start := time.Now()
+
+		c.writeHeaders(t, 3, h2cRequestHeaders("block"))
+		c.writeRawFramePrefix(t, http2.FrameData, 0, 3, 100, []byte("hello"))
+
+		require.NoError(t, c.conn.SetReadDeadline(time.Now().Add(4*testtime.Second)))
+		assert.Equal(t, uint32(3), c.nextGoAway(t),
+			"second GOAWAY must arrive when HTTP2IdleCloseTimeout elapses")
+		assert.GreaterOrEqual(t, time.Since(start), customCap*9/10)
+		c.readUntilClosed(t)
+	})
+
 	t.Run("ReadTimeout", func(t *testing.T) {
 		t.Parallel()
 		_, _, c := startIdleH2C(t, ReadTimeout(time.Second))

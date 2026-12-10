@@ -32,6 +32,7 @@ import (
 
 const (
 	frameHeaderLen = 9
+	goAwayFrameLen = frameHeaderLen + 8
 	maxStreamID    = 1<<31 - 1
 
 	// pingAckTimeout bounds how long the second GOAWAY waits for the client
@@ -74,20 +75,33 @@ func pingFrame() []byte {
 // It only keeps frame headers, and the payload of PING frames.
 type frameScanner struct {
 	buf           [frameHeaderLen + 8]byte
-	n             int  // bytes of buf filled
-	skip          int  // payload bytes left in the current frame
-	inHeaderBlock bool // a header block started, but its last frame did not
+	n             int    // bytes of buf filled
+	skip          int    // payload bytes left in the current frame
+	inHeaderBlock bool   // a header block started, but its last frame did not
+	headerStream  uint32 // odd client stream ID whose header block is in progress, if any
 }
 
 // scan calls fn with every frame header completed in p, followed by its
 // payload for PING frames, and with the offset in p where the frame started:
 // negative if it started in an earlier call.
 func (s *frameScanner) scan(p []byte, fn func(start int, frame []byte)) {
+	s.scanWith(p, fn, nil)
+}
+
+// scanWith behaves like scan and, if onHeaderBlock is non-nil, calls it with
+// the odd client stream ID of each HEADERS block once its entire payload and
+// any CONTINUATION frames through END_HEADERS have been scanned.
+func (s *frameScanner) scanWith(p []byte, fn func(start int, frame []byte), onHeaderBlock func(streamID uint32)) {
 	for off := 0; off < len(p); {
 		if s.skip > 0 {
 			k := min(s.skip, len(p)-off)
 			s.skip -= k
 			off += k
+			if s.skip == 0 && s.headerStream != 0 && !s.inHeaderBlock {
+				id := s.headerStream
+				s.headerStream = 0
+				onHeaderBlock(id)
+			}
 			continue
 		}
 		want := frameHeaderLen
@@ -101,17 +115,34 @@ func (s *frameScanner) scan(p []byte, fn func(start int, frame []byte)) {
 			return
 		}
 		length := int(s.buf[0])<<16 | int(s.buf[1])<<8 | int(s.buf[2])
-		if xhttp2.FrameType(s.buf[3]) == xhttp2.FramePing && length == len(pingData) && s.n < len(s.buf) {
+		typ := xhttp2.FrameType(s.buf[3])
+		if typ == xhttp2.FramePing && length == len(pingData) && s.n < len(s.buf) {
 			continue
 		}
-		switch xhttp2.FrameType(s.buf[3]) {
+		endHeaders := xhttp2.Flags(s.buf[4]).Has(xhttp2.FlagHeadersEndHeaders)
+		if onHeaderBlock != nil {
+			streamID := binary.BigEndian.Uint32(s.buf[5:]) & maxStreamID
+			if s.inHeaderBlock {
+				if typ != xhttp2.FrameContinuation || streamID != s.headerStream {
+					s.headerStream = 0
+				}
+			} else if typ == xhttp2.FrameHeaders && streamID%2 == 1 {
+				s.headerStream = streamID
+			}
+		}
+		switch typ {
 		case xhttp2.FrameHeaders, xhttp2.FramePushPromise, xhttp2.FrameContinuation:
 			// END_HEADERS is the same flag for all three.
-			s.inHeaderBlock = !xhttp2.Flags(s.buf[4]).Has(xhttp2.FlagHeadersEndHeaders)
+			s.inHeaderBlock = !endHeaders
 		}
 		fn(off-s.n, s.buf[:s.n])
 		s.skip = length - (s.n - frameHeaderLen)
 		s.n = 0
+		if s.skip == 0 && s.headerStream != 0 && !s.inHeaderBlock {
+			id := s.headerStream
+			s.headerStream = 0
+			onHeaderBlock(id)
+		}
 	}
 }
 
@@ -123,9 +154,20 @@ func (s *frameScanner) atBoundary() bool {
 	return s.n == 0 && s.skip == 0 && !s.inHeaderBlock
 }
 
-// frameRead handles a fully read HTTP/2 frame, which started at start in
-// what Read read.
-// It updates the last stream ID, and notes the PING ACK, which the next Read
+// headerBlockRead advances the last stream ID once a client HEADERS block
+// (HEADERS payload and any CONTINUATION frames through END_HEADERS) has been
+// read completely, unless the idle-close GOAWAY was already injected.
+func (tc *TrackedConn) headerBlockRead(id uint32) {
+	if !tc.injected {
+		tc.idMu.Lock()
+		tc.lastStreamID = max(id, tc.lastStreamID)
+		tc.idMu.Unlock()
+	}
+}
+
+// frameRead handles a client HTTP/2 frame header (and payload for PING) read
+// at start in what Read read.
+// It notes the client's SETTINGS and the PING ACK, which the next Read
 // signals: the reader may read ahead, as a [bufio.Reader] does, so the HTTP/2
 // server may not have processed the frames read with the ACK yet. The reader
 // only reads again once it consumed them, and the HTTP/2 server reads a frame
@@ -136,12 +178,6 @@ func (s *frameScanner) atBoundary() bool {
 // GOAWAY there: see closeIdle. The last stream ID is final from then on.
 func (tc *TrackedConn) frameRead(start int, frame []byte) {
 	switch xhttp2.FrameType(frame[3]) {
-	case xhttp2.FrameHeaders:
-		if id := binary.BigEndian.Uint32(frame[5:]) & maxStreamID; id%2 == 1 && !tc.injected {
-			tc.idMu.Lock()
-			tc.lastStreamID = max(id, tc.lastStreamID)
-			tc.idMu.Unlock()
-		}
 	case xhttp2.FrameSettings:
 		tc.sawSettings = true
 	case xhttp2.FramePing:
@@ -164,8 +200,10 @@ func (tc *TrackedConn) frameRead(start int, frame []byte) {
 // Once the second GOAWAY is sent, a graceful GOAWAY of the server's own with
 // no lower last stream ID only repeats it, so Write drops it, if b holds all
 // of it: the HTTP/2 server of x/net/http2 before Go 1.27 sends one on
-// shutdown. A lower one tells the client that the server stopped earlier
-// than the second GOAWAY said, so it is written.
+// shutdown. A lower one overrides ours: if our second GOAWAY is still queued
+// in pending, it is dropped so only the server's lower GOAWAY is written;
+// otherwise the server's lower GOAWAY is written and sentLastStreamID is
+// lowered to match.
 // Note: only thread-safe if tc.wmu is held.
 func (tc *TrackedConn) frameWrite(b []byte, start int, frame []byte) {
 	tc.prefaceSent = true
@@ -175,11 +213,25 @@ func (tc *TrackedConn) frameWrite(b []byte, start int, frame []byte) {
 	if tc.goAway == goAwaySecond {
 		length := int(frame[0])<<16 | int(frame[1])<<8 | int(frame[2])
 		end := start + frameHeaderLen + length
-		if payload := start + frameHeaderLen; start >= 0 && length >= 8 && end <= len(b) &&
-			binary.BigEndian.Uint32(b[payload:])&maxStreamID >= tc.sentLastStreamID &&
-			xhttp2.ErrCode(binary.BigEndian.Uint32(b[payload+4:])) == xhttp2.ErrCodeNo {
-			tc.split = start
-			tc.swallow = end - start
+		if payload := start + frameHeaderLen; start >= 0 && length >= 8 && end <= len(b) {
+			serverLast := binary.BigEndian.Uint32(b[payload:]) & maxStreamID
+			errCode := xhttp2.ErrCode(binary.BigEndian.Uint32(b[payload+4:]))
+			if errCode == xhttp2.ErrCodeNo {
+				if serverLast >= tc.sentLastStreamID {
+					tc.split = start
+					tc.swallow = end - start
+					return
+				}
+				tc.sentLastStreamID = serverLast
+			}
+			if tc.pendingSecond {
+				tc.pending = tc.pending[:len(tc.pending)-goAwayFrameLen]
+				tc.pendingSecond = false
+				tc.split = start
+			}
+		} else if tc.pendingSecond {
+			tc.pending = nil
+			tc.pendingSecond = false
 		}
 		return
 	}
@@ -243,6 +295,7 @@ func (tc *TrackedConn) goAwayFramesLocked(target goAwayState) []byte {
 			lastStreamID := tc.lastStreamID
 			tc.idMu.Unlock()
 			tc.sentLastStreamID = lastStreamID
+			tc.pendingSecond = true
 			frames = append(frames, goAwayFrame(lastStreamID)...)
 		}
 	}
@@ -275,5 +328,6 @@ func (tc *TrackedConn) flushLocked() error {
 	}
 	_, err := tc.conn.Write(tc.pending)
 	tc.pending = nil
+	tc.pendingSecond = false
 	return err
 }

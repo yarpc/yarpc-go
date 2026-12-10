@@ -338,6 +338,24 @@ func TestTrackedConnIdleClose(t *testing.T) {
 		awaitDone(t, done, "must be done once closed")
 	})
 
+	t.Run("custom IdleCloseTimeout shorter than pingAckTimeout", func(t *testing.T) {
+		t.Parallel()
+		p := newH2PipeWith(t, func(tc *TrackedConn) {
+			tc.idleTimeout = noIdleTimeout
+			tc.idleCloseTimeout = 100 * time.Millisecond
+		}, settingsFrame(), headersFrame(1))
+
+		start := time.Now()
+		done := startCloseIdle(p.tc)
+		assert.Equal(t, uint32(maxStreamID), p.readGoAway(t))
+		p.readPing(t)
+
+		assert.Equal(t, uint32(1), p.readGoAway(t), "must send second GOAWAY when IdleCloseTimeout fires")
+		assert.Less(t, time.Since(start), pingAckTimeout, "must not wait past IdleCloseTimeout")
+		p.readEOF(t)
+		awaitDone(t, done, "must be done once closed")
+	})
+
 	t.Run("PING ACK late before client SETTINGS", func(t *testing.T) {
 		t.Parallel()
 		// Start with only the client preface (no SETTINGS frame yet).
@@ -727,11 +745,17 @@ func (e *netTimeoutError) Unwrap() error { return e.err }
 
 func TestShutdownHelperIdleTimeout(t *testing.T) {
 	tests := []struct {
-		desc string
-		opts []ShutdownHelperOption
-		want time.Duration
+		desc          string
+		opts          []ShutdownHelperOption
+		wantIdle      time.Duration
+		wantIdleClose time.Duration
 	}{
-		{desc: "set", opts: []ShutdownHelperOption{IdleTimeout(time.Minute)}, want: time.Minute},
+		{
+			desc:          "set",
+			opts:          []ShutdownHelperOption{IdleTimeout(time.Minute), IdleCloseTimeout(3 * time.Second)},
+			wantIdle:      time.Minute,
+			wantIdleClose: 3 * time.Second,
+		},
 		{desc: "not set"},
 	}
 	for _, tt := range tests {
@@ -741,7 +765,8 @@ func TestShutdownHelperIdleTimeout(t *testing.T) {
 			require.NoError(t, err)
 			tc, ok := conn.(*TrackedConn)
 			require.True(t, ok, "want a *TrackedConn, got %T", conn)
-			assert.Equal(t, tt.want, tc.idleTimeout)
+			assert.Equal(t, tt.wantIdle, tc.idleTimeout)
+			assert.Equal(t, tt.wantIdleClose, tc.idleCloseTimeout)
 		})
 	}
 }

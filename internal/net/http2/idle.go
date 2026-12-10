@@ -36,6 +36,12 @@ const (
 	injectNone   int32 = iota // Not wanted yet.
 	injectWanted              // Wanted at the next frame boundary: the PING ACK did not come in time.
 	injectDone                // Injected; final state.
+
+	// defaultIdleCloseTimeout bounds how long closeIdle waits after sending the
+	// first GOAWAY when the client neither acknowledges the PING nor reaches a
+	// frame boundary (for example, it opens a stream after the first GOAWAY and
+	// stalls inside a DATA frame).
+	defaultIdleCloseTimeout = 5 * time.Second
 )
 
 var (
@@ -117,7 +123,9 @@ func (tc *TrackedConn) ConnState(state http.ConnState) {
 //
 // If the PING ACK does not come in time, the reader injects the GOAWAY at
 // the next frame boundary, which it wakes up for. If it never gets to one,
-// with no stream open, tc writes the second GOAWAY itself, and closes.
+// with no stream open, tc writes the second GOAWAY itself, and closes; even
+// with a stream open, the wait after the first GOAWAY is bounded by
+// idleCloseTimeout (defaulting to defaultIdleCloseTimeout).
 func (tc *TrackedConn) closeIdle() {
 	if tc.idle.active.Load() || !tc.idle.closing.CompareAndSwap(false, true) {
 		return
@@ -125,33 +133,57 @@ func (tc *TrackedConn) closeIdle() {
 	if tc.advance(goAwayFirst) != nil {
 		return
 	}
+	idleCloseTimeout := tc.idleCloseTimeout
+	if idleCloseTimeout <= 0 {
+		idleCloseTimeout = defaultIdleCloseTimeout
+	}
+	deadline := time.NewTimer(idleCloseTimeout)
+	defer deadline.Stop()
+
+	pingTimer := time.NewTimer(pingAckTimeout)
 	select {
 	case <-tc.pingAcked:
+		pingTimer.Stop()
 	case <-tc.closed:
+		pingTimer.Stop()
 		return
-	case <-time.After(pingAckTimeout):
+	case <-pingTimer.C:
+	case <-deadline.C:
+		pingTimer.Stop()
+		_ = tc.advance(goAwaySecond)
+		_ = tc.Close()
+		return
 	}
 
 	// Unless injected right after the PING ACK already.
 	if tc.idle.inject.CompareAndSwap(injectNone, injectWanted) {
 		tc.wakeReader()
 	}
+	ticker := time.NewTicker(pingAckTimeout)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-tc.idle.injected:
 			return
 		case <-tc.closed:
 			return
-		case <-time.After(pingAckTimeout):
-		}
-		if !tc.idle.active.Load() {
-			// The client stopped in the middle of a frame, with no stream
-			// open: no need to wait for the end of it.
+		case <-deadline.C:
+			// Even with a stream open, bound how long an idle-closing
+			// connection waits for a client that neither acknowledged the
+			// PING nor completed its frame.
 			_ = tc.advance(goAwaySecond)
 			_ = tc.Close()
 			return
+		case <-ticker.C:
+			if !tc.idle.active.Load() {
+				// The client stopped in the middle of a frame, with no stream
+				// open: no need to wait for the end of it.
+				_ = tc.advance(goAwaySecond)
+				_ = tc.Close()
+				return
+			}
+			tc.wakeReader()
 		}
-		tc.wakeReader()
 	}
 }
 

@@ -238,6 +238,22 @@ func IdleTimeout(timeout time.Duration) InboundOption {
 	}
 }
 
+// HTTP2IdleCloseTimeout returns an InboundOption that bounds how long a
+// graceful idle close of a prior-knowledge h2c connection waits after sending
+// the first GOAWAY when the client neither acknowledges the PING nor reaches a
+// frame boundary (for example, it opens a stream after the first GOAWAY and
+// stalls inside a DATA frame). Once timeout elapses, the inbound writes the
+// second GOAWAY and closes the connection even if a stream is still open.
+//
+// Only applies when the HTTP/2 shutdown helper is enabled and IdleTimeout (or
+// ReadTimeout) is positive. Non-positive values use the default of 5 seconds.
+// If ReadTimeout is set and shorter, it bounds stalled request bodies earlier.
+func HTTP2IdleCloseTimeout(timeout time.Duration) InboundOption {
+	return func(i *Inbound) {
+		i.http2IdleCloseTimeout = timeout
+	}
+}
+
 // NewInbound builds a new HTTP inbound that listens on the given address and
 // sharing this transport.
 func (t *Transport) NewInbound(addr string, opts ...InboundOption) *Inbound {
@@ -268,18 +284,19 @@ func (t *Transport) NewInbound(addr string, opts ...InboundOption) *Inbound {
 // Inbound receives YARPC requests using an HTTP server. It may be constructed
 // using the NewInbound method on the Transport.
 type Inbound struct {
-	addr            string
-	mux             *http.ServeMux
-	muxPattern      string
-	server          *intnet.HTTPServer
-	shutdownHelper  intneth2.ShutdownHelper // nil = no shutdown helper
-	shutdownTimeout time.Duration
-	router          transport.Router
-	tracer          opentracing.Tracer
-	logger          *zap.Logger
-	transport       *Transport
-	grabHeaders     map[string]struct{}
-	interceptors    []func(http.Handler) http.Handler
+	addr                  string
+	mux                   *http.ServeMux
+	muxPattern            string
+	server                *intnet.HTTPServer
+	shutdownHelper        intneth2.ShutdownHelper // nil = no shutdown helper
+	shutdownTimeout       time.Duration
+	http2IdleCloseTimeout time.Duration
+	router                transport.Router
+	tracer                opentracing.Tracer
+	logger                *zap.Logger
+	transport             *Transport
+	grabHeaders           map[string]struct{}
+	interceptors          []func(http.Handler) http.Handler
 
 	once *lifecycle.Once
 
@@ -404,8 +421,9 @@ func (i *Inbound) start() error {
 			// The shutdown helper closes the idle h2c connections it tracks,
 			// gracefully: x/net/http2 must not close them itself. It still
 			// closes the others: upgraded from HTTP/1.1, or not tracked.
-			// The copy shares the internal state of h2s, with which
-			// i.server.Shutdown reaches the connections that h2s serves.
+			// The shallow copy shares h2s's internal connection-tracking state
+			// (a pointer), so i.server.Shutdown still reaches connections served
+			// by noIdleCloseH2S (guarded by TestInboundH2CStopWithIdleCloseConn).
 			copied := *h2s
 			copied.IdleTimeout = xNetTimeoutValue
 			noIdleCloseH2S = &copied
@@ -430,7 +448,10 @@ func (i *Inbound) start() error {
 		return err
 	}
 	if !i.disableHTTP2ShutdownHelper {
-		i.shutdownHelper = intneth2.NewShutdownHelper(intneth2.IdleTimeout(idleTimeout))
+		i.shutdownHelper = intneth2.NewShutdownHelper(
+			intneth2.IdleTimeout(idleTimeout),
+			intneth2.IdleCloseTimeout(i.http2IdleCloseTimeout),
+		)
 		listener = intneth2.WrapListener(listener, i.shutdownHelper)
 	}
 

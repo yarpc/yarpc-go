@@ -745,6 +745,16 @@ func TestTrackedConnWrite(t *testing.T) {
 			want:   cat(data, firstGoAway(), errGoAway.Bytes()), // must not flush NO_ERROR GOAWAY after error GOAWAY
 		},
 		{
+			desc: "server GOAWAY split, second GOAWAY pending",
+			before: func(tc *TrackedConn) {
+				_, err := tc.Write(data[:5])
+				require.NoError(t, err)
+				secondGoAway(tc)
+			},
+			writes: [][]byte{cat(data[5:], serverGoAway[:frameHeaderLen+2]), serverGoAway[frameHeaderLen+2:]},
+			want:   cat(data, serverGoAway), // must not flush pending GOAWAY after split server GOAWAY
+		},
+		{
 			desc: "second GOAWAY pending in a header block",
 			before: func(tc *TrackedConn) {
 				require.NoError(t, tc.advance(goAwayFirst))

@@ -398,6 +398,9 @@ func benchmarkH2CIdleClose(b *testing.B, idleClose bool) {
 				goAways++
 			}
 		}
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetLinger(0) // avoid TIME_WAIT ephemeral port exhaustion across benchmark iterations
+		}
 		_ = conn.Close()
 	}
 }
