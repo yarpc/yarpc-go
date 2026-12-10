@@ -1565,7 +1565,6 @@ func TestTrackedConnPingAckRead(t *testing.T) {
 	server, client := net.Pipe()
 	tc := newTrackedConn(server, (&recordingHelper{}).TrackConnection).(*TrackedConn)
 	tc.shuttingDown.Store(true)
-	tc.markInjected() // isolate PING ACK signaling from GOAWAY injection
 	t.Cleanup(func() {
 		_ = client.Close()
 		_ = tc.Close()
@@ -1585,15 +1584,18 @@ func TestTrackedConnPingAckRead(t *testing.T) {
 	assert.Equal(t, uint32(3), tc.lastStreamID)
 	assert.False(t, isClosed(tc.pingAcked), "must wait for the reader to consume what it read with the PING ACK")
 
+	// The next Read must signal the PING ACK and deliver the injected GOAWAY
+	// without waiting for the client to send more bytes.
+	n, err = tc.Read(b)
+	require.NoError(t, err)
+	assert.Equal(t, clientGoAway, b[:n])
+	assert.True(t, isClosed(tc.pingAcked), "must signal the PING ACK on the next Read")
+
 	read := make(chan error, 1)
 	go func() {
 		_, err := tc.Read(b) // the client sends nothing more
 		read <- err
 	}()
-	require.Eventually(t, func() bool { return isClosed(tc.pingAcked) }, time.Second, time.Millisecond,
-		"must signal the PING ACK on the next Read")
-	assert.Empty(t, read, "must signal the PING ACK before the next Read blocks")
-
 	require.NoError(t, client.Close())
 	assert.ErrorIs(t, <-read, io.EOF)
 }
