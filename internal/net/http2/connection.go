@@ -268,7 +268,7 @@ func (tc *TrackedConn) Write(b []byte) (n int, err error) {
 	tc.wmu.Lock()
 	defer tc.wmu.Unlock()
 
-	if tc.wpartialPending {
+	if tc.wpartialPending || (len(tc.pending) > 0 && !tc.pendingSecond && tc.atBoundaryLocked()) {
 		if err := tc.flushLocked(); err != nil {
 			return 0, err
 		}
