@@ -1564,6 +1564,8 @@ func TestTrackedConnShutdown(t *testing.T) {
 func TestTrackedConnPingAckRead(t *testing.T) {
 	server, client := net.Pipe()
 	tc := newTrackedConn(server, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+	tc.shuttingDown.Store(true)
+	tc.markInjected() // isolate PING ACK signaling from GOAWAY injection
 	t.Cleanup(func() {
 		_ = client.Close()
 		_ = tc.Close()

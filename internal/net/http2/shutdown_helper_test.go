@@ -21,6 +21,7 @@
 package http2
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -266,6 +267,84 @@ func TestGracefulShutdownHelperIsShutdownReady(t *testing.T) {
 		assert.False(t, h.IsShutdownReady(ctx), "must report the connections not ready")
 		assert.False(t, isClosed(tc.done()), "must not close connections")
 		assert.Equal(t, shutdownReady, h.shutdownState())
+	})
+
+	t.Run("wedged client does not hang IsShutdownReady", func(t *testing.T) {
+		t.Parallel()
+		h := newGracefulShutdownHelper()
+
+		// Track one wedged net.Pipe client that stops reading after SETTINGS.
+		server, client := net.Pipe()
+		wedged := newTrackedConn(server, h.TrackConnection).(*TrackedConn)
+		t.Cleanup(func() {
+			_ = wedged.Close()
+			_ = client.Close()
+		})
+		go func() {
+			_, _ = client.Write(append([]byte(xhttp2.ClientPreface), settingsFrame()...))
+		}()
+		_, err := wedged.Read(make([]byte, 128))
+		require.NoError(t, err)
+		settingsRead := make(chan struct{})
+		go func() {
+			defer close(settingsRead)
+			_, _ = io.ReadFull(client, make([]byte, len(settingsFrame())))
+		}()
+		_, err = wedged.Write(settingsFrame())
+		require.NoError(t, err)
+		<-settingsRead
+
+		// Plus a healthy client that ACKs immediately.
+		healthy, _ := newHelperConn(t, h)
+		close(healthy.pingAcked)
+
+		h.BeginShutdown()
+
+		ctx, cancel := context.WithTimeout(context.Background(), pingAckTimeout+time.Second)
+		defer cancel()
+		start := time.Now()
+		assert.True(t, h.IsShutdownReady(ctx),
+			"wedged client must not starve IsShutdownReady past pingAckTimeout")
+		assert.Less(t, time.Since(start), pingAckTimeout+500*time.Millisecond)
+	})
+
+	t.Run("unsolicited PING ACK before shutdown does not shorten drain", func(t *testing.T) {
+		t.Parallel()
+		h := newGracefulShutdownHelper()
+		server, client := net.Pipe()
+		tc := newTrackedConn(server, h.TrackConnection).(*TrackedConn)
+		t.Cleanup(func() {
+			_ = tc.Close()
+			_ = client.Close()
+		})
+
+		unsolicited := bytes.Join([][]byte{
+			[]byte(xhttp2.ClientPreface),
+			settingsFrame(),
+			rawFrame(xhttp2.FramePing, xhttp2.FlagPingAck, 0, pingData[:]),
+		}, nil)
+		go func() {
+			_, _ = client.Write(unsolicited)
+			_, _ = client.Write(rawFrame(xhttp2.FrameSettings, xhttp2.FlagSettingsAck, 0, nil))
+		}()
+		buf := make([]byte, 256)
+		_, err := tc.Read(buf)
+		require.NoError(t, err)
+		_, err = tc.Read(buf)
+		require.NoError(t, err)
+
+		// Drain server writes (SETTINGS + shutdown first GOAWAY/PING) without ever ACKing the shutdown PING.
+		go func() { _, _ = io.Copy(io.Discard, client) }()
+		_, err = tc.Write(settingsFrame())
+		require.NoError(t, err)
+
+		h.BeginShutdown()
+		ctx, cancel := context.WithTimeout(context.Background(), pingAckTimeout+time.Second)
+		defer cancel()
+		start := time.Now()
+		assert.True(t, h.IsShutdownReady(ctx))
+		assert.GreaterOrEqual(t, time.Since(start), pingAckTimeout-50*time.Millisecond,
+			"unsolicited PING ACK before shutdown must not bypass the 1-RTT grace window")
 	})
 }
 
