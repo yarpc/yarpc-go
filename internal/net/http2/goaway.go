@@ -25,6 +25,7 @@ package http2
 import (
 	"bytes"
 	"encoding/binary"
+	"os"
 	"time"
 
 	xhttp2 "golang.org/x/net/http2"
@@ -337,14 +338,17 @@ func (tc *TrackedConn) finishServerGoAwayLocked(prev int) (int, error) {
 			tc.wscan.skip = debugLen
 			tc.wdrop = debugLen
 			return curBytes, nil
-		} else if errCode != xhttp2.ErrCodeNo && serverLast > tc.sentLastStreamID {
-			binary.BigEndian.PutUint32(tc.wbuf[frameHeaderLen:], tc.sentLastStreamID)
 		}
-	} else if errCode != xhttp2.ErrCodeNo && serverLast > tc.sentLastStreamID {
-		binary.BigEndian.PutUint32(tc.wbuf[frameHeaderLen:], tc.sentLastStreamID)
 	}
 
-	m, err := tc.conn.Write(tc.wbuf[tc.wsent:goAwayFrameLen])
+	out := tc.wbuf[tc.wsent:goAwayFrameLen]
+	if tc.goAway >= goAwaySecond && errCode != xhttp2.ErrCodeNo && serverLast > tc.sentLastStreamID {
+		frame := tc.wbuf
+		binary.BigEndian.PutUint32(frame[frameHeaderLen:], tc.sentLastStreamID)
+		out = frame[tc.wsent:goAwayFrameLen]
+	}
+
+	m, err := tc.conn.Write(out)
 	sent := tc.wsent + m
 	if sent > 0 && !tc.wgoAwayReady {
 		if tc.goAway < goAwaySecond {
@@ -419,7 +423,10 @@ func (tc *TrackedConn) writeOwedFrames() bool {
 	defer tc.wmu.Unlock()
 	if tc.goAway < goAwaySecond || len(tc.pending) > 0 {
 		_ = tc.conn.SetWriteDeadline(time.Now().Add(closeWriteTimeout))
-		_ = tc.writeLocked(tc.goAwayFramesLocked(goAwaySecond))
+		tc.pending = append(tc.pending, tc.goAwayFramesLocked(goAwaySecond)...)
+		if tc.wireAtBoundaryLocked() || tc.wpartialPending {
+			_ = tc.flushLocked()
+		}
 	}
 	return true
 }
@@ -446,13 +453,21 @@ func (tc *TrackedConn) goAwayFramesLocked(target goAwayState) []byte {
 	return frames
 }
 
+// wireAtBoundaryLocked reports whether the underlying connection is between
+// two frames outside a header block once the server started its connection
+// preface, even if a buffered frame prefix has not started writing yet.
+// Note: only thread-safe if tc.wmu is held.
+func (tc *TrackedConn) wireAtBoundaryLocked() bool {
+	return tc.prefaceSent && tc.wsent == 0 && !tc.wpartialPending && tc.wscan.atBoundary()
+}
+
 // atBoundaryLocked reports whether frames can be written now: between two
 // frames outside a header block, with no partial header, GOAWAY, or pending
 // frame buffered, once the server started its connection preface, as its
 // SETTINGS frame MUST come first (RFC 9113 §3.4).
 // Note: only thread-safe if tc.wmu is held.
 func (tc *TrackedConn) atBoundaryLocked() bool {
-	return tc.prefaceSent && tc.wn == 0 && !tc.wpartialPending && tc.wscan.atBoundary()
+	return tc.wn == 0 && tc.wireAtBoundaryLocked()
 }
 
 // writeLocked writes frames now if between two frames (or continuing a
@@ -476,7 +491,7 @@ func (tc *TrackedConn) flushLocked() error {
 		tc.pending = nil
 		tc.pendingSecond = false
 		tc.wpartialPending = false
-		if err == nil && tc.goAway >= goAwayFirst {
+		if tc.goAway >= goAwayFirst {
 			tc.markFirstFlushed()
 		}
 		return err
@@ -485,7 +500,7 @@ func (tc *TrackedConn) flushLocked() error {
 		tc.pending = tc.pending[m:]
 		tc.pendingSecond = false
 		tc.wpartialPending = true
-	} else if !tc.wpartialPending {
+	} else if !tc.wpartialPending && !os.IsTimeout(err) {
 		tc.pending = nil
 		tc.pendingSecond = false
 	}
