@@ -183,18 +183,71 @@ func TestTrackedConnFrameRead(t *testing.T) {
 			want  uint32
 		}{
 			{"first stream", rawFrame(xhttp2.FrameHeaders, xhttp2.FlagHeadersEndHeaders, 1, []byte{0x82}), 1},
-			{"higher stream", rawFrame(xhttp2.FrameHeaders, 0, 5, []byte{0x82}), 5},
-			{"lower stream", rawFrame(xhttp2.FrameHeaders, 0, 3, []byte{0x82}), 5},
-			{"server stream", rawFrame(xhttp2.FrameHeaders, 0, 8, []byte{0x82}), 5},
+			{"higher stream", rawFrame(xhttp2.FrameHeaders, xhttp2.FlagHeadersEndHeaders, 5, []byte{0x82}), 5},
+			{"lower stream", rawFrame(xhttp2.FrameHeaders, xhttp2.FlagHeadersEndHeaders, 3, []byte{0x82}), 5},
+			{"server stream", rawFrame(xhttp2.FrameHeaders, xhttp2.FlagHeadersEndHeaders, 8, []byte{0x82}), 5},
 			{"not HEADERS", rawFrame(xhttp2.FrameData, 0, 9, []byte("hello")), 5},
 			{"PRIORITY", rawFrame(xhttp2.FramePriority, 0, 11, make([]byte, 5)), 5},
-			{"reserved bit", rawFrame(xhttp2.FrameHeaders, 0, 1<<31|7, []byte{0x82}), 7},
-			{"max stream", rawFrame(xhttp2.FrameHeaders, 0, maxStreamID, nil), maxStreamID},
+			{"reserved bit", rawFrame(xhttp2.FrameHeaders, xhttp2.FlagHeadersEndHeaders, 1<<31|7, []byte{0x82}), 7},
+			{"max stream", rawFrame(xhttp2.FrameHeaders, xhttp2.FlagHeadersEndHeaders, maxStreamID, nil), maxStreamID},
 		}
 		for _, step := range steps {
 			s.scan(step.frame, tc.frameRead)
 			assert.Equal(t, step.want, tc.lastStreamID, step.desc)
 		}
+	})
+
+	t.Run("incomplete HEADERS does not advance last stream ID", func(t *testing.T) {
+		readChunk := func(t *testing.T, tc *TrackedConn, conn *fakeConn, chunk []byte) {
+			t.Helper()
+			conn.reads = append(conn.reads, chunk)
+			buf := make([]byte, max(len(chunk), 64))
+			for len(conn.reads) > 0 {
+				_, err := tc.Read(buf)
+				require.NoError(t, err)
+			}
+		}
+
+		t.Run("partial HEADERS payload", func(t *testing.T) {
+			tc, conn := newTrackedFakeConn(t, &recordingHelper{}, headersFrame(1))
+			require.Equal(t, uint32(1), lastStreamID(tc))
+
+			h3 := rawFrame(xhttp2.FrameHeaders, xhttp2.FlagHeadersEndHeaders, 3, []byte{0x82, 0x86, 0x84, 0x41})
+			readChunk(t, tc, conn, h3[:frameHeaderLen+1])
+			assert.Equal(t, uint32(1), lastStreamID(tc), "must not advance before HEADERS payload is complete")
+
+			readChunk(t, tc, conn, h3[frameHeaderLen+1:])
+			assert.Equal(t, uint32(3), lastStreamID(tc), "must advance once HEADERS payload completes")
+		})
+
+		t.Run("HEADERS without END_HEADERS", func(t *testing.T) {
+			tc, conn := newTrackedFakeConn(t, &recordingHelper{})
+			require.Zero(t, lastStreamID(tc))
+
+			h1 := rawFrame(xhttp2.FrameHeaders, 0, 1, []byte{0x82})
+			readChunk(t, tc, conn, h1)
+			assert.Zero(t, lastStreamID(tc), "must not advance without END_HEADERS")
+
+			c1 := rawFrame(xhttp2.FrameContinuation, 0, 1, []byte{0x86})
+			readChunk(t, tc, conn, c1)
+			assert.Zero(t, lastStreamID(tc), "must not advance on CONTINUATION without END_HEADERS")
+
+			c2 := rawFrame(xhttp2.FrameContinuation, xhttp2.FlagContinuationEndHeaders, 1, []byte{0x84, 0x41})
+			readChunk(t, tc, conn, c2[:frameHeaderLen+1])
+			assert.Zero(t, lastStreamID(tc), "must not advance before final CONTINUATION payload completes")
+
+			readChunk(t, tc, conn, c2[frameHeaderLen+1:])
+			assert.Equal(t, uint32(1), lastStreamID(tc), "must advance once header block completes")
+		})
+
+		t.Run("interrupted header block", func(t *testing.T) {
+			tc, conn := newTrackedFakeConn(t, &recordingHelper{}, headersFrame(1))
+			require.Equal(t, uint32(1), lastStreamID(tc))
+
+			readChunk(t, tc, conn, rawFrame(xhttp2.FrameHeaders, 0, 3, []byte{0x82}))
+			readChunk(t, tc, conn, rawFrame(xhttp2.FramePing, 0, 0, make([]byte, 8)))
+			assert.Equal(t, uint32(1), lastStreamID(tc), "must not advance on protocol-error frame inside header block")
+		})
 	})
 
 	t.Run("PING ACK", func(t *testing.T) {

@@ -25,6 +25,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
@@ -959,6 +960,104 @@ func TestInboundH2CShutdownServesStreamOpenedBeforePingAck(t *testing.T) {
 	}
 }
 
+// TestInboundH2CShutdownMidHeadersStall stops an inbound while an h2c client
+// stalls mid-HEADERS (either incomplete HEADERS payload or HEADERS without
+// END_HEADERS): the second GOAWAY must not advertise the incomplete stream as
+// processed.
+func TestInboundH2CShutdownMidHeadersStall(t *testing.T) {
+	t.Run("partial HEADERS payload", func(t *testing.T) {
+		inbound, h := startBlockingInbound(t)
+		h.releaseAll()
+		c := dialManualPingH2C(t, inbound.Addr().String())
+		c.ping(t)
+		c.openStream(t, 1, h2cRequestHeaders("block"), []byte("payload-1"))
+		h.awaitEntered(t)
+		require.Equal(t, map[uint32]string{1: "payload-1"}, c.responses(t, 1))
+
+		stopErr := make(chan error, 1)
+		go func() { stopErr <- inbound.Stop() }()
+
+		assert.Equal(t, uint32(math.MaxInt32), c.nextGoAway(t),
+			"first GOAWAY must reserve the whole stream ID space")
+		c.nextPing(t) // held back
+
+		// Write stream 3's 9-byte HEADERS header + partial payload and stall.
+		c.writeRawFramePrefix(t, http2.FrameHeaders, http2.FlagHeadersEndHeaders, 3, 32, []byte{0x82, 0x86, 0x84, 0x41})
+
+		assert.Equal(t, uint32(1), c.nextGoAway(t),
+			"second GOAWAY must not advertise stream 3 whose HEADERS payload never completed")
+		h.assertNotCalled(t, "stream 3 must not reach the handler")
+
+		require.NoError(t, c.conn.Close())
+		awaitStopped(t, stopErr)
+	})
+
+	t.Run("HEADERS without END_HEADERS", func(t *testing.T) {
+		inbound, h := startBlockingInbound(t)
+		h.releaseAll()
+		c := dialManualPingH2C(t, inbound.Addr().String())
+		c.ping(t)
+
+		stopErr := make(chan error, 1)
+		go func() { stopErr <- inbound.Stop() }()
+
+		assert.Equal(t, uint32(math.MaxInt32), c.nextGoAway(t),
+			"first GOAWAY must reserve the whole stream ID space")
+		c.nextPing(t) // held back
+
+		// Write stream 1 HEADERS without END_HEADERS, followed by silence.
+		c.writeHeadersFragment(t, 1, h2cRequestHeaders("block"), false)
+
+		assert.Equal(t, uint32(0), c.nextGoAway(t),
+			"second GOAWAY must report lastStreamID=0 when END_HEADERS never arrived")
+		h.assertNotCalled(t, "stream 1 must not reach the handler")
+
+		require.NoError(t, c.conn.Close())
+		awaitStopped(t, stopErr)
+	})
+}
+
+// TestInboundH2CShutdownStalledDataBoundsWait stops an inbound while an h2c
+// client never ACKs the PING, opens a stream after the first GOAWAY, and
+// stalls inside a DATA frame: the second GOAWAY must still arrive at the PING
+// ACK timeout and Stop must close the connection at ShutdownTimeout.
+func TestInboundH2CShutdownStalledDataBoundsWait(t *testing.T) {
+	const pingAckTimeout = time.Second
+	shutdownTimeout := 2 * time.Second
+
+	inbound, h := startBlockingInbound(t, ShutdownTimeout(shutdownTimeout))
+	h.releaseAll()
+	c := dialManualPingH2C(t, inbound.Addr().String())
+	c.ping(t)
+	c.openStream(t, 1, h2cRequestHeaders("block"), []byte("payload-1"))
+	h.awaitEntered(t)
+	require.Equal(t, map[uint32]string{1: "payload-1"}, c.responses(t, 1))
+
+	start := time.Now()
+	stopErr := make(chan error, 1)
+	go func() { stopErr <- inbound.Stop() }()
+
+	assert.Equal(t, uint32(math.MaxInt32), c.nextGoAway(t),
+		"first GOAWAY must reserve the whole stream ID space")
+	c.nextPing(t) // held back
+
+	// Open stream 3 and stall in the middle of a DATA frame.
+	c.writeHeaders(t, 3, h2cRequestHeaders("block"))
+	c.writeRawFramePrefix(t, http2.FrameData, 0, 3, 100, []byte("hello"))
+
+	assert.Equal(t, uint32(3), c.nextGoAway(t),
+		"second GOAWAY must still arrive once the PING ACK times out")
+	assert.GreaterOrEqual(t, time.Since(start), pingAckTimeout*9/10)
+
+	c.readUntilClosedWithoutRestart(t)
+	select {
+	case err := <-stopErr:
+		assert.ErrorIs(t, err, context.DeadlineExceeded, "Stop must time out and close stalled connection")
+	case <-time.After(5 * testtime.Second):
+		require.FailNow(t, "Stop hung past ShutdownTimeout")
+	}
+}
+
 // TestInboundH2CShutdownWithLargePayloads stops an inbound while a large body
 // is in flight on an h2c stream, so that the GOAWAY frames land between the
 // HEADERS and the DATA frames of the stream: of the request, while the client
@@ -1202,6 +1301,12 @@ func (c *manualPingH2CConn) openStream(t *testing.T, streamID uint32, headers ma
 // writeHeaders writes the headers of a POST request on a new stream, leaving
 // it open for its body.
 func (c *manualPingH2CConn) writeHeaders(t *testing.T, streamID uint32, headers map[string]string) {
+	c.writeHeadersFragment(t, streamID, headers, true)
+}
+
+// writeHeadersFragment writes a HEADERS frame for a POST request with the
+// given EndHeaders flag.
+func (c *manualPingH2CConn) writeHeadersFragment(t *testing.T, streamID uint32, headers map[string]string, endHeaders bool) {
 	c.encBuf.Reset()
 	fields := []hpack.HeaderField{
 		{Name: ":method", Value: "POST"},
@@ -1218,8 +1323,19 @@ func (c *manualPingH2CConn) writeHeaders(t *testing.T, streamID uint32, headers 
 	require.NoError(t, c.framer.WriteHeaders(http2.HeadersFrameParam{
 		StreamID:      streamID,
 		BlockFragment: c.encBuf.Bytes(),
-		EndHeaders:    true,
+		EndHeaders:    endHeaders,
 	}), "failed to open stream %d", streamID)
+}
+
+// writeRawFramePrefix writes an HTTP/2 9-byte frame header advertising
+// payloadLen bytes followed by only prefix (a mid-frame stall).
+func (c *manualPingH2CConn) writeRawFramePrefix(t *testing.T, typ http2.FrameType, flags http2.Flags, streamID uint32, payloadLen int, prefix []byte) {
+	var hdr [9]byte
+	hdr[0], hdr[1], hdr[2] = byte(payloadLen>>16), byte(payloadLen>>8), byte(payloadLen)
+	hdr[3], hdr[4] = byte(typ), byte(flags)
+	binary.BigEndian.PutUint32(hdr[5:], streamID)
+	_, err := c.conn.Write(append(hdr[:], prefix...))
+	require.NoError(t, err, "failed to write partial %v frame on stream %d", typ, streamID)
 }
 
 // writeBody writes body on streamID, in DATA frames of at most the default
