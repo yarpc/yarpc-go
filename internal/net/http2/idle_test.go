@@ -370,6 +370,70 @@ func TestTrackedConnIdleClose(t *testing.T) {
 			awaitDone(t, done, "closeIdle must return once queued first GOAWAY flushes")
 			assert.False(t, tc.isClosed(), "must not close once both first GOAWAY flush and injection completed")
 		})
+
+		t.Run("queued first GOAWAY timeout on flush recovers on retry without closing", func(t *testing.T) {
+			t.Parallel()
+			conn := &shortWriteReadConn{
+				reads: [][]byte{
+					append([]byte(xhttp2.ClientPreface), settingsFrame()...),
+					pingAck,
+				},
+			}
+			tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+			tc.idleTimeout = noIdleTimeout
+			tc.idleCloseTimeout = 250 * time.Millisecond
+			t.Cleanup(func() { _ = tc.Close() })
+
+			_, err := tc.Read(make([]byte, 256))
+			require.NoError(t, err)
+			require.True(t, tc.tracked.Load())
+			_, err = tc.Write(settingsFrame())
+			require.NoError(t, err)
+
+			partialFrame := rawFrame(xhttp2.FramePing, 0, 0, make([]byte, 8))
+			_, err = tc.Write(partialFrame[:len(partialFrame)-1])
+			require.NoError(t, err)
+
+			tc.lmu.Lock()
+			tc.idle.deadline = time.Now().Add(-time.Second)
+			tc.lmu.Unlock()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				tc.closeIdle()
+			}()
+
+			require.Eventually(t, func() bool {
+				tc.wmu.Lock()
+				defer tc.wmu.Unlock()
+				return tc.goAway == goAwayFirst && len(tc.pending) > 0
+			}, time.Second, time.Millisecond)
+
+			// Finishing the partial frame writes the last byte (Write 3), then
+			// flushing queued firstGoAway (Write 4) hits a 0-byte write timeout.
+			conn.setLimitAtWrite(4, 0, os.ErrDeadlineExceeded)
+			n, err := tc.Write(partialFrame[len(partialFrame)-1:])
+			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+			require.Equal(t, 1, n)
+
+			// Deliver PING ACK and injected clientGoAway.
+			n, err = tc.Read(make([]byte, 256))
+			require.NoError(t, err)
+			require.Equal(t, len(pingAck), n)
+			buf := make([]byte, 256)
+			n, err = tc.Read(buf)
+			require.NoError(t, err)
+			require.Equal(t, clientGoAway, buf[:n])
+
+			// Server writes its own GOAWAY after writes recover: queued firstGoAway
+			// must still be flushed ahead of it, unblocking closeIdle without watchdog abort.
+			_, err = tc.Write(goAwayFrame(1))
+			require.NoError(t, err)
+
+			awaitDone(t, done, "closeIdle must complete once recovered write flushes firstGoAway")
+			assert.False(t, tc.isClosed(), "must not hard-close an active connection after transient flush timeout")
+			assert.True(t, tc.firstFlushed.Load())
+		})
 	})
 
 	t.Run("blocked writer does not prevent closeIdle timeout", func(t *testing.T) {
@@ -1232,6 +1296,26 @@ func (c *errOnReadConn) Read(b []byte) (int, error) {
 	c.chunks = c.chunks[1:]
 	n := copy(b, ch.data)
 	return n, ch.err
+}
+
+type shortWriteReadConn struct {
+	shortWriteConn
+	mu    sync.Mutex
+	reads [][]byte
+}
+
+func (c *shortWriteReadConn) Read(b []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.reads) == 0 {
+		return 0, io.EOF
+	}
+	chunk := c.reads[0]
+	n := copy(b, chunk)
+	if c.reads[0] = chunk[n:]; len(c.reads[0]) == 0 {
+		c.reads = c.reads[1:]
+	}
+	return n, nil
 }
 
 type hookReadConn struct {
