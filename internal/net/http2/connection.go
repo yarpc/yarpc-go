@@ -52,7 +52,8 @@ type TrackedConn struct {
 	trackFn ConnectionTrackerFunc
 
 	// Set on creation, by the listener.
-	idleTimeout time.Duration // closes gracefully once idle for that long, if > 0: see ConnState
+	idleTimeout      time.Duration // closes gracefully once idle for that long, if > 0: see ConnState
+	idleCloseTimeout time.Duration // caps closeIdle fallback wait after the first GOAWAY; <= 0 uses defaultIdleCloseTimeout
 
 	// Only used by the goroutine reading.
 	sniffed     int  // bytes of the HTTP/2 client preface read so far
@@ -89,6 +90,7 @@ type TrackedConn struct {
 	prefaceSent      bool // the server started its connection preface
 	goAway           goAwayState
 	pending          []byte // frames to write at the next frame boundary
+	pendingSecond    bool   // the last goAwayFrameLen bytes of pending are our second GOAWAY
 	split            int    // where Write writes pending frames ahead of a server GOAWAY, or -1
 	swallow          int    // bytes of a repeated server GOAWAY that Write drops at split
 	sentLastStreamID uint32 // last stream ID of the second GOAWAY, once sent
@@ -203,7 +205,7 @@ func (tc *TrackedConn) Read(b []byte) (n int, err error) {
 			return n, err
 		}
 	}
-	tc.rscan.scan(p, tc.frameRead)
+	tc.rscan.scanWith(p, tc.frameRead, tc.headerBlockRead)
 	if tc.injectAt > 0 {
 		// The GOAWAY goes right after the PING ACK: what follows waits for it.
 		end := n - len(p) + tc.injectAt

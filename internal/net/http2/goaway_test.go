@@ -192,7 +192,7 @@ func TestTrackedConnFrameRead(t *testing.T) {
 			{"max stream", rawFrame(xhttp2.FrameHeaders, xhttp2.FlagHeadersEndHeaders, maxStreamID, nil), maxStreamID},
 		}
 		for _, step := range steps {
-			s.scan(step.frame, tc.frameRead)
+			s.scanWith(step.frame, tc.frameRead, tc.headerBlockRead)
 			assert.Equal(t, step.want, tc.lastStreamID, step.desc)
 		}
 	})

@@ -78,6 +78,18 @@ func IdleTimeout(d time.Duration) ShutdownHelperOption {
 	}
 }
 
+// IdleCloseTimeout bounds how long an idle-closing connection waits after
+// sending the first GOAWAY when the client neither acknowledges the PING nor
+// reaches a frame boundary (for example, it opens a stream after the first
+// GOAWAY and stalls inside a DATA frame). Once d elapses, the helper writes
+// the second GOAWAY and closes the connection even if a stream is still open.
+// Non-positive values use the default of 5 seconds.
+func IdleCloseTimeout(d time.Duration) ShutdownHelperOption {
+	return func(h *gracefulShutdownHelper) {
+		h.idleCloseTimeout = d
+	}
+}
+
 // NewShutdownHelper creates an HTTP/2 server shutdown helper.
 func NewShutdownHelper(opts ...ShutdownHelperOption) ShutdownHelper {
 	h := newGracefulShutdownHelper()
@@ -130,7 +142,8 @@ var _ listenerTracker = (*gracefulShutdownHelper)(nil)
 // down every tracked HTTP/2 connection gracefully, with two GOAWAY frames,
 // on server shutdown. Each [TrackedConn] runs its own shutdown.
 type gracefulShutdownHelper struct {
-	idleTimeout time.Duration // set on creation, for connections to use: see IdleTimeout
+	idleTimeout      time.Duration // set on creation, for connections to use: see IdleTimeout
+	idleCloseTimeout time.Duration // set on creation, for connections to use: see IdleCloseTimeout
 
 	mu        sync.Mutex
 	conns     map[*TrackedConn]struct{}
