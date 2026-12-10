@@ -612,16 +612,18 @@ func TestTrackedConnIdleClose(t *testing.T) {
 		assert.Equal(t, uint32(maxStreamID), p.readGoAway(t))
 		p.readPing(t)
 
-		// Streams opened with the ACK are served; the GOAWAY goes right after
-		// it, before what follows in the same read.
+		// Streams opened with the ACK are served, even in the same read after
+		// it: the GOAWAY goes at the end of that read, before what follows.
 		p.send(t, headersFrame(3), bytes.Join([][]byte{pingAck, headersFrame(5)}, nil))
-		p.awaitServed(t, settingsFrame(), headersFrame(1), headersFrame(3), pingAck, clientGoAway, headersFrame(5))
-		assert.Equal(t, uint32(3), lastStreamID(p.tc), "must not count streams read after the GOAWAY")
+		p.awaitServed(t, settingsFrame(), headersFrame(1), headersFrame(3), pingAck, headersFrame(5), clientGoAway)
 		awaitDone(t, done, "must be done once the GOAWAY is injected")
+		p.send(t, headersFrame(7))
+		p.awaitServed(t, settingsFrame(), headersFrame(1), headersFrame(3), pingAck, headersFrame(5), clientGoAway, headersFrame(7))
+		assert.Equal(t, uint32(5), lastStreamID(p.tc), "must not count streams read after the GOAWAY")
 
 		// The HTTP/2 server answers with the second GOAWAY.
-		p.serverGoAway(3)
-		assert.Equal(t, uint32(3), p.readGoAway(t))
+		p.serverGoAway(5)
+		assert.Equal(t, uint32(5), p.readGoAway(t))
 	})
 
 	t.Run("PING ACK late", func(t *testing.T) {
@@ -1246,11 +1248,11 @@ func TestTrackedConnIdleCloseShortReads(t *testing.T) {
 			errBoom := errors.New("boom")
 			pingAck := rawFrame(xhttp2.FramePing, xhttp2.FlagPingAck, 0, pingData[:])
 			prefix := append([]byte(xhttp2.ClientPreface), settingsFrame()...)
-			tail := headersFrame(5)
+			admitted, tail := headersFrame(5), headersFrame(7)[:frameHeaderLen-2]
 			conn := &errOnReadConn{
 				chunks: []readChunk{
 					{data: prefix},
-					{data: append(append([]byte(nil), pingAck...), tail...), err: errBoom},
+					{data: bytes.Join([][]byte{pingAck, admitted, tail}, nil), err: errBoom},
 				},
 			}
 			tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
@@ -1272,8 +1274,10 @@ func TestTrackedConnIdleCloseShortReads(t *testing.T) {
 					break
 				}
 			}
-			assert.Equal(t, bytes.Join([][]byte{pingAck, clientGoAway, tail}, nil), got)
+			assert.Equal(t, bytes.Join([][]byte{pingAck, admitted, clientGoAway, tail}, nil), got,
+				"must inject at the last frame boundary of the read with the PING ACK")
 			assert.ErrorIs(t, gotErr, errBoom, "must deliver the read error after injected GOAWAY and held bytes")
+			assert.Equal(t, uint32(5), lastStreamID(tc), "must count the streams read before the GOAWAY")
 		})
 	})
 }

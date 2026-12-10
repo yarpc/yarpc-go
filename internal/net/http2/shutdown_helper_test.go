@@ -28,6 +28,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -338,14 +339,47 @@ func TestGracefulShutdownHelperIsShutdownReady(t *testing.T) {
 		_, err = tc.Write(settingsFrame())
 		require.NoError(t, err)
 
-		h.BeginShutdown()
-		ctx, cancel := context.WithTimeout(context.Background(), pingAckTimeout+time.Second)
-		defer cancel()
 		start := time.Now()
+		h.BeginShutdown()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*pingAckTimeout+time.Second)
+		defer cancel()
 		assert.True(t, h.IsShutdownReady(ctx))
-		assert.GreaterOrEqual(t, time.Since(start), pingAckTimeout-50*time.Millisecond,
+		assert.GreaterOrEqual(t, time.Since(start), pingAckTimeout,
 			"unsolicited PING ACK before shutdown must not bypass the 1-RTT grace window")
 	})
+
+	t.Run("server GOAWAY before shutdown ends the first phase", func(t *testing.T) {
+		h := newGracefulShutdownHelper()
+		tc, conn := newHelperConn(t, h)
+		// As the HTTP/2 server does once the client sent a GOAWAY.
+		_, err := tc.Write(append(settingsFrame(), goAwayFrame(1)...))
+		require.NoError(t, err)
+		// Read before shutting down: not waited on.
+		tc.frameRead(0, rawFrame(xhttp2.FramePing, xhttp2.FlagPingAck, 0, pingData[:]))
+		conn.written.Reset()
+
+		h.BeginShutdown()
+		start := time.Now()
+		assert.True(t, h.IsShutdownReady(context.Background()))
+		assert.Less(t, time.Since(start), pingAckTimeout/2, "must not wait for a PING ACK")
+		assert.Empty(t, conn.written.Bytes(), "must not write any GOAWAY again")
+		assert.Equal(t, injectNone, tc.idle.inject.Load(), "must not inject a client GOAWAY")
+	})
+}
+
+// gatedWriteConn is a [fakeConn] whose writes wait until release is closed,
+// even once closed.
+type gatedWriteConn struct {
+	fakeConn
+	writing chan struct{}
+	once    sync.Once
+	release chan struct{}
+}
+
+func (c *gatedWriteConn) Write(b []byte) (int, error) {
+	c.once.Do(func() { close(c.writing) })
+	<-c.release
+	return c.fakeConn.Write(b)
 }
 
 func TestGracefulShutdownHelperIsShutdownComplete(t *testing.T) {
@@ -364,6 +398,36 @@ func TestGracefulShutdownHelperIsShutdownComplete(t *testing.T) {
 		assert.True(t, h.IsShutdownComplete(context.Background()))
 		assert.Equal(t, shutdownComplete, h.shutdownState())
 		assert.True(t, h.IsShutdownComplete(context.Background()), "must remain complete")
+	})
+
+	t.Run("waits for the first GOAWAY write to end", func(t *testing.T) {
+		h := newGracefulShutdownHelper()
+		conn := &gatedWriteConn{
+			fakeConn: fakeConn{reads: [][]byte{[]byte(xhttp2.ClientPreface)}},
+			writing:  make(chan struct{}),
+			release:  make(chan struct{}),
+		}
+		tc := newTrackedConn(conn, h.TrackConnection).(*TrackedConn)
+		_, err := tc.Read(make([]byte, len(xhttp2.ClientPreface)))
+		require.NoError(t, err)
+		require.True(t, tc.tracked.Load())
+		tc.prefaceSent = true
+
+		h.BeginShutdown()
+		select {
+		case <-conn.writing:
+		case <-time.After(time.Second):
+			t.Fatal("must write the first GOAWAY")
+		}
+		require.NoError(t, tc.Close())
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		assert.False(t, h.IsShutdownComplete(ctx), "must wait for the first GOAWAY write to end")
+
+		close(conn.release)
+		assert.True(t, h.IsShutdownComplete(context.Background()))
+		assert.Equal(t, firstGoAway(), conn.written.Bytes(), "must write nothing else")
 	})
 
 	t.Run("connections close", func(t *testing.T) {
