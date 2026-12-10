@@ -1134,6 +1134,87 @@ func TestTrackedConnWrite(t *testing.T) {
 				assert.Equal(t, len(raw)-11, m)
 				assert.Equal(t, errGoAway.Bytes(), conn.written.Bytes())
 			})
+
+			t.Run("clamped error GOAWAY does not corrupt LastStreamID on mid-ID short write", func(t *testing.T) {
+				const (
+					sentLast   uint32 = 0x01010103
+					higherLast uint32 = 0x02000001
+				)
+				var higherErrGA, wantClampedGA bytes.Buffer
+				require.NoError(t, xhttp2.NewFramer(&higherErrGA, nil).WriteGoAway(higherLast, xhttp2.ErrCodeProtocol, nil))
+				require.NoError(t, xhttp2.NewFramer(&wantClampedGA, nil).WriteGoAway(sentLast, xhttp2.ErrCodeProtocol, nil))
+				raw := higherErrGA.Bytes()
+
+				for _, splitAt := range []int{10, 11, 12} {
+					t.Run(fmt.Sprintf("single-write/split=%d", splitAt), func(t *testing.T) {
+						conn := &shortWriteConn{}
+						tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+						tc.tracked.Store(true)
+						tc.prefaceSent = true
+						tc.lastStreamID = sentLast
+						require.NoError(t, tc.advance(goAwaySecond))
+						conn.written.Reset()
+
+						conn.setLimit(splitAt, os.ErrDeadlineExceeded)
+						n, err := tc.Write(raw)
+						require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+						require.Equal(t, splitAt, n)
+
+						m, err := tc.Write(raw[n:])
+						require.NoError(t, err)
+						assert.Equal(t, len(raw)-n, m)
+						assert.Equal(t, wantClampedGA.Bytes(), conn.written.Bytes(),
+							"clamped LastStreamID must not mix high bytes of sentLastStreamID with low bytes of serverLast")
+					})
+				}
+
+				t.Run("split-write zero-byte failure then retry", func(t *testing.T) {
+					conn := &shortWriteConn{}
+					tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+					tc.tracked.Store(true)
+					tc.prefaceSent = true
+					tc.lastStreamID = sentLast
+					require.NoError(t, tc.advance(goAwaySecond))
+					conn.written.Reset()
+
+					n, err := tc.Write(raw[:11])
+					require.NoError(t, err)
+					require.Equal(t, 11, n)
+
+					conn.setLimit(0, os.ErrDeadlineExceeded)
+					n, err = tc.Write(raw[11:])
+					require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+					assert.Zero(t, n)
+
+					m, err := tc.Write(raw[11:])
+					require.NoError(t, err)
+					assert.Equal(t, len(raw)-11, m)
+					assert.Equal(t, wantClampedGA.Bytes(), conn.written.Bytes(),
+						"zero-byte failure must not leave tc.wbuf mutated for retry")
+				})
+			})
+
+			t.Run("first GOAWAY timeout before server GOAWAY is retained for retry", func(t *testing.T) {
+				conn := &shortWriteConn{}
+				tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+				tc.tracked.Store(true)
+
+				settings := settingsFrame()
+				combined := cat(settings, serverGoAway)
+				// Write 1 = settings succeeds (9B); Write 2 = firstGoAway times out with 0 bytes written.
+				conn.setLimitAtWrite(2, 0, os.ErrDeadlineExceeded)
+				n, err := tc.Write(combined)
+				require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+				require.Equal(t, len(settings), n)
+
+				// Retry remaining serverGoAway (as x/net writeWithByteTimeout does):
+				// firstGoAway + PING must still precede serverGoAway on the wire.
+				m, err := tc.Write(combined[n:])
+				require.NoError(t, err)
+				assert.Equal(t, len(serverGoAway), m)
+				assert.Equal(t, cat(settings, firstGoAway(), serverGoAway), conn.written.Bytes())
+				assert.True(t, tc.firstFlushed.Load())
+			})
 		})
 
 		t.Run("short write on pending GOAWAY flush retains tail", func(t *testing.T) {
@@ -1162,6 +1243,54 @@ func TestTrackedConnWrite(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, len(data), n)
 			assert.Equal(t, cat(firstGoAway(), data), conn.written.Bytes())
+		})
+
+		t.Run("pending first GOAWAY full write with error still marks firstFlushed", func(t *testing.T) {
+			conn := &shortWriteConn{}
+			tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+			tc.tracked.Store(true)
+			tc.prefaceSent = true
+
+			conn.setLimit(len(firstGoAway()), os.ErrDeadlineExceeded)
+			err := tc.advance(goAwayFirst)
+			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+			assert.Equal(t, firstGoAway(), conn.written.Bytes())
+			assert.True(t, tc.firstFlushed.Load(), "must mark firstFlushed when all bytes of firstGoAway were written")
+		})
+
+		t.Run("drain timeout retains first GOAWAY for Close", func(t *testing.T) {
+			conn := &shortWriteConn{}
+			tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+			tc.tracked.Store(true)
+			tc.prefaceSent = true
+			tc.lastStreamID = 7
+
+			conn.setLimit(0, os.ErrDeadlineExceeded)
+			tc.shuttingDown.Store(true)
+			tc.drain()
+			assert.Empty(t, conn.written.Bytes())
+
+			require.NoError(t, tc.Close())
+			assert.Equal(t, cat(firstGoAway(), goAwayFrame(7)), conn.written.Bytes(),
+				"Close must still write firstGoAway + PING when drain's write timed out with 0 bytes")
+		})
+
+		t.Run("Close writes owed GOAWAY when buffered header prefix has 0 wire bytes", func(t *testing.T) {
+			conn := &shortWriteConn{}
+			tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+			tc.tracked.Store(true)
+			tc.prefaceSent = true
+			tc.lastStreamID = 5
+
+			n, err := tc.Write(data[:5])
+			require.NoError(t, err)
+			require.Equal(t, 5, n)
+			require.Empty(t, conn.written.Bytes(), "partial header must still be buffered with 0 wire bytes")
+
+			tc.shuttingDown.Store(true)
+			require.NoError(t, tc.Close())
+			assert.Equal(t, cat(firstGoAway(), goAwayFrame(5)), conn.written.Bytes(),
+				"Close must flush owed GOAWAY frames when wire is at a frame boundary (wsent == 0)")
 		})
 
 		t.Run("split non-GOAWAY header returns full count with error", func(t *testing.T) {
