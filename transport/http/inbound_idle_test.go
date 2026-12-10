@@ -826,16 +826,14 @@ func TestInboundH2CIdleCloseStalledDataBoundsWait(t *testing.T) {
 	})
 }
 
-// TestInboundH2CStopWithIdleCloseConn guards the shallow copy of http2.Server
-// (sharing its internal state) in Inbound.start: when an idle-close h2c
-// connection is open and the client does not close its socket first, Stop must
-// reach the connection through http.Server.Shutdown and return nil well before
-// ShutdownTimeout.
+// TestInboundH2CStopWithIdleCloseConn verifies that Stop drains and closes
+// idle-close h2c connections without requiring the client to close its socket
+// first, and guards the shallow copy of http2.Server (sharing its internal
+// state) in Inbound.start: even when a client stalls mid-frame so client
+// GOAWAY injection cannot run, http.Server.Shutdown must still reach
+// noIdleCloseH2S's connections and return nil well before ShutdownTimeout.
 func TestInboundH2CStopWithIdleCloseConn(t *testing.T) {
 	t.Parallel()
-	if xNetUsesServerWrap() {
-		t.Skip("x/net/http2 server_wrap.go creates a one-off http.Server when ServeConnOpts.BaseConfig != nil, so http.Server.Shutdown does not reach hijacked h2c connections")
-	}
 
 	shutdownTimeout := 4 * testtime.Second
 	for _, tt := range []struct {
@@ -858,7 +856,7 @@ func TestInboundH2CStopWithIdleCloseConn(t *testing.T) {
 			c.ackPing(t, c.nextPing(t))
 			assert.Equal(t, uint32(1), c.nextGoAway(t), "second GOAWAY must carry the last processed stream")
 			// Do NOT close c from the client side: the server's Shutdown must
-			// close the idle connection via the shared http2.Server state.
+			// close the idle connection.
 			c.readUntilClosedWithoutRestart(t)
 
 			select {
@@ -868,7 +866,7 @@ func TestInboundH2CStopWithIdleCloseConn(t *testing.T) {
 				require.FailNow(t, "Stop did not return")
 			}
 			assert.Less(t, time.Since(start), shutdownTimeout,
-				"Stop must complete before ShutdownTimeout via shared http2.Server state")
+				"Stop must complete before ShutdownTimeout")
 		})
 
 		t.Run(tt.name+"/in-flight completes", func(t *testing.T) {
@@ -901,6 +899,38 @@ func TestInboundH2CStopWithIdleCloseConn(t *testing.T) {
 			}
 			assert.Less(t, time.Since(start), shutdownTimeout,
 				"Stop must complete before ShutdownTimeout once the in-flight stream finishes")
+		})
+
+		t.Run(tt.name+"/mid-frame stall reached by Server.Shutdown", func(t *testing.T) {
+			t.Parallel()
+			if xNetUsesServerWrap() {
+				t.Skip("x/net/http2 server_wrap.go creates a one-off http.Server when ServeConnOpts.BaseConfig != nil, so http.Server.Shutdown does not reach hijacked h2c connections")
+			}
+			inbound, _, c := startIdleH2C(t, tt.opt, ShutdownTimeout(shutdownTimeout))
+
+			start := time.Now()
+			stopErr := make(chan error, 1)
+			go func() { stopErr <- inbound.Stop() }()
+
+			assert.Equal(t, uint32(math.MaxInt32), c.nextGoAway(t),
+				"first GOAWAY must reserve the whole stream ID space")
+			c.nextPing(t) // held back
+			// Stall mid-HEADERS so client GOAWAY injection cannot reach a frame
+			// boundary; only http.Server.Shutdown via shared http2.Server state
+			// can trigger the server's GOAWAY and close before ShutdownTimeout.
+			c.writeRawFramePrefix(t, http2.FrameHeaders, http2.FlagHeadersEndHeaders, 3, 32, []byte{0x82, 0x86, 0x84, 0x41})
+
+			assert.Equal(t, uint32(1), c.nextGoAway(t), "second GOAWAY must carry stream 1")
+			c.readUntilClosedWithoutRestart(t)
+
+			select {
+			case err := <-stopErr:
+				require.NoError(t, err, "Stop must return nil before ShutdownTimeout via shared http2.Server state")
+			case <-time.After(shutdownTimeout + 2*testtime.Second):
+				require.FailNow(t, "Stop did not return")
+			}
+			assert.Less(t, time.Since(start), shutdownTimeout,
+				"Stop must complete before ShutdownTimeout via shared http2.Server state")
 		})
 	}
 }

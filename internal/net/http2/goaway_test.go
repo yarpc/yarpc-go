@@ -192,7 +192,7 @@ func TestTrackedConnFrameRead(t *testing.T) {
 			{"max stream", rawFrame(xhttp2.FrameHeaders, xhttp2.FlagHeadersEndHeaders, maxStreamID, nil), maxStreamID},
 		}
 		for _, step := range steps {
-			s.scanWith(step.frame, tc.frameRead, tc.headerBlockRead)
+			s.scanWith(step.frame, tc.frameRead, tc.headerBlockRead, nil)
 			assert.Equal(t, step.want, tc.lastStreamID, step.desc)
 		}
 	})
@@ -409,7 +409,21 @@ func TestTrackedConnDrain(t *testing.T) {
 		close(tc.pingAcked)
 
 		tc.drain()
-		assert.Equal(t, append(firstGoAway(), goAwayFrame(3)...), conn.written.Bytes())
+		assert.Equal(t, firstGoAway(), conn.written.Bytes(),
+			"drain must let the HTTP/2 server write the second GOAWAY via injected client GOAWAY")
+		assert.Equal(t, injectWanted, tc.idle.inject.Load(), "must request client GOAWAY injection")
+		assert.True(t, tc.waking.Load(), "must wake the reader to inject client GOAWAY")
+	})
+
+	t.Run("already injected", func(t *testing.T) {
+		tc, conn := newTrackedFakeConn(t, &recordingHelper{}, headersFrame(3))
+		tc.markInjected()
+		tc.deliverInjected()
+
+		start := time.Now()
+		tc.drain()
+		assert.Less(t, time.Since(start), pingAckTimeout, "must return immediately once already injected")
+		assert.Equal(t, firstGoAway(), conn.written.Bytes())
 	})
 
 	t.Run("closed", func(t *testing.T) {

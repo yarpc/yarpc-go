@@ -78,12 +78,16 @@ func IdleTimeout(d time.Duration) ShutdownHelperOption {
 	}
 }
 
-// IdleCloseTimeout bounds how long an idle-closing connection waits after
-// sending the first GOAWAY when the client neither acknowledges the PING nor
-// reaches a frame boundary (for example, it opens a stream after the first
-// GOAWAY and stalls inside a DATA frame). Once d elapses, the helper writes
-// the second GOAWAY and closes the connection even if a stream is still open.
-// Non-positive values use the default of 5 seconds.
+// IdleCloseTimeout bounds how long an idle-closing connection waits to hand
+// off graceful shutdown to the HTTP/2 server (including writing the first
+// GOAWAY and waiting for the PING ACK or a frame boundary). Once d elapses
+// without a handoff (for example, the client stalls inside a single frame,
+// streams a single large frame slower than d without acknowledging the PING,
+// or stops reading so the socket writer blocks), the helper stops reading,
+// makes a best-effort time-bounded write of any owed GOAWAY frames, and
+// closes the connection even if a stream is still open. In a hard close, the
+// final GOAWAY may not reach a peer that has stopped reading. Non-positive
+// values use the default of 5 seconds.
 func IdleCloseTimeout(d time.Duration) ShutdownHelperOption {
 	return func(h *gracefulShutdownHelper) {
 		h.idleCloseTimeout = d

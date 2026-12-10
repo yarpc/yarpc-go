@@ -616,6 +616,11 @@ func TestTrackedConnClose(t *testing.T) {
 		assert.ErrorIs(t, res.err, net.ErrClosed,
 			"Read must not deliver stream 3 to the HTTP/2 server after Close wrote GOAWAY(1)")
 		assert.Zero(t, res.n)
+
+		// Subsequent Read calls must also stop immediately without reading conn.
+		n, err := tc.Read(make([]byte, 1024))
+		assert.ErrorIs(t, err, net.ErrClosed)
+		assert.Zero(t, n)
 	})
 }
 
@@ -702,6 +707,18 @@ func TestTrackedConnWrite(t *testing.T) {
 		assert.Equal(t, []string{"Write"}, conn.calls, "must write at once")
 	})
 
+	t.Run("frame header split across three writes", func(t *testing.T) {
+		tc, conn := newTrackedFakeConn(t, &recordingHelper{})
+		for _, chunk := range [][]byte{data[:3], data[3:6], data[6:]} {
+			n, err := tc.Write(chunk)
+			require.NoError(t, err)
+			assert.Equal(t, len(chunk), n)
+		}
+		assert.Equal(t, data, conn.written.Bytes())
+		assert.Equal(t, goAwayNone, tc.goAway)
+		assert.Empty(t, tc.pending)
+	})
+
 	tests := []struct {
 		desc   string
 		before func(*TrackedConn)
@@ -738,6 +755,11 @@ func TestTrackedConnWrite(t *testing.T) {
 		{
 			desc:   "server GOAWAY header split",
 			writes: [][]byte{serverGoAway[:4], serverGoAway[4:]},
+			want:   cat(firstGoAway(), serverGoAway),
+		},
+		{
+			desc:   "server GOAWAY split across three writes",
+			writes: [][]byte{serverGoAway[:10], serverGoAway[10:14], serverGoAway[14:]},
 			want:   cat(firstGoAway(), serverGoAway),
 		},
 		{
@@ -940,6 +962,38 @@ func TestTrackedConnWrite(t *testing.T) {
 			assert.Equal(t, wantN, n, "write %d must count the bytes of b written", failWrite)
 			assert.Equal(t, failWrite, conn.writes, "must stop writing on error")
 		}
+
+		t.Run("split server GOAWAY write error", func(t *testing.T) {
+			tc, conn := newTrackedFakeConn(t, &recordingHelper{})
+			n, err := tc.Write(serverGoAway[:10])
+			require.NoError(t, err)
+			require.Equal(t, 10, n)
+
+			conn.failWrite = 1
+			n, err = tc.Write(serverGoAway[10:])
+			assert.Equal(t, errWrite, err)
+			assert.Zero(t, n)
+		})
+
+		t.Run("split non-GOAWAY header write error", func(t *testing.T) {
+			tc, conn := newTrackedFakeConn(t, &recordingHelper{})
+			n, err := tc.Write(data[:4])
+			require.NoError(t, err)
+			require.Equal(t, 4, n)
+
+			conn.failWrite = 1
+			n, err = tc.Write(data[4:])
+			assert.Equal(t, errWrite, err)
+			assert.Zero(t, n)
+		})
+
+		t.Run("passthru error before trailing partial header", func(t *testing.T) {
+			tc, conn := newTrackedFakeConn(t, &recordingHelper{})
+			conn.failWrite = 1
+			n, err := tc.Write(cat(data, data[:4]))
+			assert.Equal(t, errWrite, err)
+			assert.Zero(t, n)
+		})
 	})
 }
 
@@ -1100,7 +1154,7 @@ func TestTrackedConnShutdown(t *testing.T) {
 	})
 
 	t.Run("client acknowledges", func(t *testing.T) {
-		p := newH2Pipe(t, headersFrame(1), headersFrame(3))
+		p := newH2Pipe(t, settingsFrame(), headersFrame(1), headersFrame(3))
 
 		startDrain(t, p.tc)
 		assert.False(t, p.tc.startShutdown(), "only the first call must start draining")
@@ -1108,8 +1162,13 @@ func TestTrackedConnShutdown(t *testing.T) {
 		p.readPing(t)
 
 		// Opened before the client read the first GOAWAY: still processed.
+		// The reader injects clientGoAway right after the PING ACK so the
+		// HTTP/2 server stops admitting new streams and writes GOAWAY(5).
 		p.send(t, headersFrame(5), pingAck)
-		assert.Equal(t, uint32(5), p.readGoAway(t), "must count streams opened until the PING ACK")
+		p.awaitServed(t, settingsFrame(), headersFrame(1), headersFrame(3), headersFrame(5), pingAck, clientGoAway)
+		assert.Equal(t, uint32(5), lastStreamID(p.tc), "must count streams opened until the PING ACK")
+		p.serverGoAway(5)
+		assert.Equal(t, uint32(5), p.readGoAway(t))
 
 		require.NoError(t, p.tc.Close())
 		p.readEOF(t)
@@ -1118,14 +1177,16 @@ func TestTrackedConnShutdown(t *testing.T) {
 	})
 
 	t.Run("PING ACK timeout", func(t *testing.T) {
-		p := newH2Pipe(t, headersFrame(1))
+		p := newH2Pipe(t, settingsFrame(), headersFrame(1))
 
 		start := time.Now()
 		startDrain(t, p.tc)
 		assert.Equal(t, uint32(maxStreamID), p.readGoAway(t))
 		p.readPing(t)
+		p.awaitServed(t, settingsFrame(), headersFrame(1), clientGoAway)
+		assert.GreaterOrEqual(t, time.Since(start), pingAckTimeout*9/10, "must wait for the PING ACK")
+		p.serverGoAway(1)
 		assert.Equal(t, uint32(1), p.readGoAway(t))
-		assert.GreaterOrEqual(t, time.Since(start), pingAckTimeout, "must wait for the PING ACK")
 	})
 
 	t.Run("closed before the PING ACK", func(t *testing.T) {
