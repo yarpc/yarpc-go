@@ -130,11 +130,13 @@ type clientStream struct {
 	closed  atomic.Bool
 	release func(error)
 
-	// closeSent is set once the caller has half-closed the stream. From then on
-	// every message that is received is followed by a read ahead, see readAhead.
-	closeSent atomic.Bool
-	mu        sync.Mutex
-	ahead     chan recvResult // the read ahead in flight, if any
+	// closeSent is set once the caller has half-closed the stream, and
+	// aheadStarted once the stream has read ahead, which it does once, see
+	// readAhead.
+	closeSent    atomic.Bool
+	aheadStarted atomic.Bool
+	mu           sync.Mutex
+	ahead        chan recvResult // the read ahead in flight, if any
 }
 
 type recvResult struct {
@@ -192,7 +194,7 @@ func (cs *clientStream) ReceiveMessage(context.Context) (*transport.StreamMessag
 	if r.err != nil {
 		return nil, toYARPCStreamError(cs.closeWithErr(r.err))
 	}
-	if cs.closeSent.Load() {
+	if cs.closeSent.Load() && !cs.aheadStarted.Swap(true) {
 		cs.readAhead()
 	}
 	return &transport.StreamMessage{Body: newBytesBody(r.msg)}, nil
@@ -213,19 +215,22 @@ func (cs *clientStream) recv() (r recvResult) {
 }
 
 // readAhead reads the next message in the background, for the next
-// ReceiveMessage to return.
+// ReceiveMessage to return. It does so once, after the first message that
+// ReceiveMessage returns once the stream is half-closed.
 //
 // The stream's slot on its connection is given back when grpc-go finishes the
 // RPC (see Outbound.stream). Unless its context ends, grpc-go does that only
 // when a read returns an error, which is io.EOF once the server has ended the
 // call. A caller that has half-closed the stream and reads only one response,
 // as the generated client of a client-streaming call does, never reads on to
-// it, and would hold the slot until its context ends.
+// it, and would hold the slot until its context ends. A caller that reads more
+// finds the end of the stream itself, and would pay for a read ahead of each of
+// its messages with a goroutine and a hand-off to it.
 //
-// At most one read is in flight, as grpc-go requires: a read ahead is started
-// only after the previous one has been returned. None is started after an
-// error, which ends the stream: later calls to ReceiveMessage read from the
-// stream themselves, and get the error again.
+// At most one read is in flight, as grpc-go requires: the read ahead is started
+// only after the previous read has returned, and the next ReceiveMessage waits
+// for it. None is started after an error, which ends the stream: later calls
+// to ReceiveMessage read from the stream themselves, and get the error again.
 func (cs *clientStream) readAhead() {
 	ahead := make(chan recvResult, 1)
 	cs.mu.Lock()

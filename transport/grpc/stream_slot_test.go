@@ -180,13 +180,32 @@ func streamMessage(body string) *transport.StreamMessage {
 	return &transport.StreamMessage{Body: io.NopCloser(strings.NewReader(body))}
 }
 
+// receiveBody receives a message, and fails the test if none arrives within
+// five seconds, which a receive that is stuck would not do by itself.
 func receiveBody(ctx context.Context, t *testing.T, s *transport.ClientStream) string {
 	t.Helper()
-	msg, err := s.ReceiveMessage(ctx)
-	require.NoError(t, err)
-	body, err := io.ReadAll(msg.Body)
-	require.NoError(t, err)
-	return string(body)
+	type result struct {
+		body string
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		msg, err := s.ReceiveMessage(ctx)
+		if err != nil {
+			done <- result{err: err}
+			return
+		}
+		body, err := io.ReadAll(msg.Body)
+		done <- result{body: string(body), err: err}
+	}()
+	select {
+	case r := <-done:
+		require.NoError(t, r.err)
+		return r.body
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "ReceiveMessage did not return")
+		return ""
+	}
 }
 
 // A call to a client-streaming procedure ends the way the generated client ends
@@ -404,7 +423,7 @@ func receiveFrom(t *testing.T, cs *clientStream) received {
 // A bidirectional call may take its time answering, or never answer, and what
 // it is not asked for must not be read from it: nothing is read ahead until the
 // caller has half-closed the stream.
-func TestClientStreamReadsAheadOnlyOnceHalfClosed(t *testing.T) {
+func TestClientStreamDoesNotReadAheadBeforeItIsHalfClosed(t *testing.T) {
 	script := &recvScript{results: messages("a", "b")}
 	cs := scriptedClientStream(script)
 
@@ -418,7 +437,10 @@ func TestClientStreamReadsAheadOnlyOnceHalfClosed(t *testing.T) {
 		"the stream is half-closed")
 }
 
-func TestClientStreamReadsOneMessageAhead(t *testing.T) {
+// The read ahead is for the caller that reads one response and stops. A caller
+// that reads on finds the end of the stream itself, and is not made to wait for
+// a goroutine to hand it each of its messages, so the stream reads ahead once.
+func TestClientStreamReadsAheadOnce(t *testing.T) {
 	script := &recvScript{results: messages("a", "b", "c")}
 	cs := scriptedClientStream(script)
 	require.NoError(t, cs.Close(context.Background()))
@@ -430,13 +452,13 @@ func TestClientStreamReadsOneMessageAhead(t *testing.T) {
 		"and nothing beyond it")
 
 	assert.Equal(t, "b", receiveFrom(t, cs).body)
-	assert.Equal(t, "c", receiveFrom(t, cs).body)
-	assert.ErrorIs(t, receiveFrom(t, cs).err, io.EOF, "the end was read ahead")
-	assert.Never(t, func() bool { return script.count() > 4 }, 100*time.Millisecond, 5*time.Millisecond,
-		"nothing is read ahead of the end")
+	assert.Never(t, func() bool { return script.count() > 2 }, 100*time.Millisecond, 5*time.Millisecond,
+		"b is not followed by another read ahead")
 
+	assert.Equal(t, "c", receiveFrom(t, cs).body)
+	assert.ErrorIs(t, receiveFrom(t, cs).err, io.EOF)
 	assert.ErrorIs(t, receiveFrom(t, cs).err, io.EOF, "an ended stream says so again")
-	assert.Equal(t, 5, script.count())
+	assert.Equal(t, 5, script.count(), "every read after the first two was the caller's")
 }
 
 // grpc-go does not allow a stream to be read from two goroutines at once, so a
@@ -503,5 +525,19 @@ func TestClientStreamReturnsTheErrorOfAReadAhead(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, yarpcerrors.IsAborted(err), "got %v", err)
 	assert.Never(t, func() bool { return script.count() > 2 }, 100*time.Millisecond, 5*time.Millisecond,
+		"nothing is read ahead of an error")
+}
+
+// A stream whose first message after the half-close is an error has ended, and
+// is not read from again.
+func TestClientStreamDoesNotReadAheadOfAnError(t *testing.T) {
+	script := &recvScript{results: []recvResult{{err: status.Error(codes.Aborted, "server aborted")}}}
+	cs := scriptedClientStream(script)
+	require.NoError(t, cs.Close(context.Background()))
+
+	err := receiveFrom(t, cs).err
+	require.Error(t, err)
+	assert.True(t, yarpcerrors.IsAborted(err), "got %v", err)
+	assert.Never(t, func() bool { return script.count() > 1 }, 100*time.Millisecond, 5*time.Millisecond,
 		"nothing is read ahead of an error")
 }
