@@ -1610,13 +1610,19 @@ func TestRetiringConnectionKeepsStreamUntilRPCFinishes(t *testing.T) {
 	require.NoError(t, out.Start())
 	defer func() { assert.NoError(t, out.Stop()) }()
 
-	for _, halfClose := range []bool{true, false} {
-		name := "cancel without another stream operation"
-		if halfClose {
-			name = "receive after half-close"
-		}
-		t.Run(name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	for _, tc := range []struct {
+		name      string
+		halfClose bool // half-close, then receive the response
+		readToEOF bool // and receive on to io.EOF
+	}{
+		{name: "receive to the end after half-close", halfClose: true, readToEOF: true},
+		{name: "receive only the response after half-close", halfClose: true},
+		{name: "cancel without another stream operation"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Outlasts the wait below, so that a call that does not end by itself
+			// is not ended by its context.
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			p, done, err := out.Chooser().Choose(ctx, nil)
 			require.NoError(t, err)
@@ -1632,14 +1638,16 @@ func TestRetiringConnectionKeepsStreamUntilRPCFinishes(t *testing.T) {
 			require.EqualValues(t, 1, w.StreamCount())
 			require.True(t, pool.Retire(w, errors.New("test retirement")))
 
-			if halfClose {
+			if tc.halfClose {
 				require.NoError(t, stream.Close(ctx))
 				require.NoError(t, w.Context().Err(), "CloseSend must not release the connection")
 				msg, err := stream.ReceiveMessage(ctx)
 				require.NoError(t, err)
 				require.NoError(t, msg.Body.Close())
-				_, err = stream.ReceiveMessage(ctx)
-				require.ErrorIs(t, err, io.EOF)
+				if tc.readToEOF {
+					_, err = stream.ReceiveMessage(ctx)
+					require.ErrorIs(t, err, io.EOF)
+				}
 			} else {
 				cancel()
 			}

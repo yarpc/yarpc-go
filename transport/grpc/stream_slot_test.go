@@ -23,13 +23,22 @@ package grpc
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/opentracing/opentracing-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/yarpc"
 	"go.uber.org/yarpc/api/transport"
+	"go.uber.org/yarpc/encoding/raw"
+	"go.uber.org/yarpc/yarpcerrors"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // failingInjectTracer is a tracer that cannot inject a span's context into the
@@ -127,4 +136,372 @@ func TestStreamOnAClosedChannelGivesBackItsStreamSlotOnce(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Zero(t, conns[0].StreamCount())
+}
+
+// streamHandlerFunc is a transport.StreamHandler that is a function.
+type streamHandlerFunc func(*transport.ServerStream) error
+
+func (f streamHandlerFunc) HandleStream(s *transport.ServerStream) error { return f(s) }
+
+// serveStream serves handler as the stream procedure that rawStreamRequest
+// calls, and returns an outbound to it that holds one connection.
+func serveStream(t *testing.T, handler transport.StreamHandler) *Outbound {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	serverTransport := NewTransport()
+	inbound := serverTransport.NewInbound(listener)
+	router := yarpc.NewMapRouter("service")
+	router.Register([]transport.Procedure{{
+		Name:        "stream",
+		Service:     "service",
+		Encoding:    raw.Encoding,
+		HandlerSpec: transport.NewStreamHandlerSpec(handler),
+	}})
+	inbound.SetRouter(router)
+	require.NoError(t, serverTransport.Start())
+	require.NoError(t, inbound.Start())
+	t.Cleanup(func() {
+		assert.NoError(t, inbound.Stop())
+		assert.NoError(t, serverTransport.Stop())
+	})
+
+	clientTransport := NewTransport(WithDynamicConnectionScaling(false))
+	require.NoError(t, clientTransport.Start())
+	t.Cleanup(func() { assert.NoError(t, clientTransport.Stop()) })
+	out := clientTransport.NewSingleOutbound(listener.Addr().String())
+	require.NoError(t, out.Start())
+	t.Cleanup(func() { assert.NoError(t, out.Stop()) })
+	return out
+}
+
+func streamMessage(body string) *transport.StreamMessage {
+	return &transport.StreamMessage{Body: io.NopCloser(strings.NewReader(body))}
+}
+
+func receiveBody(ctx context.Context, t *testing.T, s *transport.ClientStream) string {
+	t.Helper()
+	msg, err := s.ReceiveMessage(ctx)
+	require.NoError(t, err)
+	body, err := io.ReadAll(msg.Body)
+	require.NoError(t, err)
+	return string(body)
+}
+
+// A call to a client-streaming procedure ends the way the generated client ends
+// it: the stream is half-closed, its one response is read, and nothing more.
+// grpc-go finishes an RPC, and so reports it finished, only when a read returns
+// an error such as io.EOF, so the stream reads on by itself. The slot is given
+// back when the server ends the call, not when the caller's context ends.
+func TestClientStreamingCallGivesBackItsStreamSlotOnceItsResponseIsRead(t *testing.T) {
+	out := serveStream(t, streamHandlerFunc(func(s *transport.ServerStream) error {
+		for {
+			_, err := s.ReceiveMessage(s.Context())
+			if err == io.EOF {
+				return s.SendMessage(s.Context(), streamMessage("done"))
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}))
+	p := peerOf(t, out)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	stream, err := out.CallStream(ctx, rawStreamRequest())
+	require.NoError(t, err)
+	require.NoError(t, stream.SendMessage(ctx, streamMessage("a")))
+	require.NoError(t, stream.SendMessage(ctx, streamMessage("b")))
+	require.EqualValues(t, 1, streamsHeld(p), "the call is open")
+	require.NoError(t, stream.Close(ctx))
+
+	assert.Equal(t, "done", receiveBody(ctx, t, stream))
+
+	assert.Eventually(t, func() bool { return streamsHeld(p) == 0 }, 5*time.Second, 10*time.Millisecond,
+		"the server has ended the call and the caller has not given up on it")
+	assert.NoError(t, ctx.Err())
+}
+
+// Reading ahead must not give the slot back early: a half-closed call that the
+// server is still answering holds it, whatever has been read so far, and the
+// messages arrive in order.
+func TestServerStreamingCallKeepsItsStreamSlotUntilTheServerEndsIt(t *testing.T) {
+	proceed := make(chan struct{})
+	out := serveStream(t, streamHandlerFunc(func(s *transport.ServerStream) error {
+		if _, err := s.ReceiveMessage(s.Context()); err != nil {
+			return err
+		}
+		if err := s.SendMessage(s.Context(), streamMessage("1")); err != nil {
+			return err
+		}
+		select {
+		case <-proceed:
+		case <-s.Context().Done():
+			return s.Context().Err()
+		}
+		for _, body := range []string{"2", "3"} {
+			if err := s.SendMessage(s.Context(), streamMessage(body)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	p := peerOf(t, out)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	stream, err := out.CallStream(ctx, rawStreamRequest())
+	require.NoError(t, err)
+	require.NoError(t, stream.SendMessage(ctx, streamMessage("request")))
+	require.NoError(t, stream.Close(ctx))
+	assert.Equal(t, "1", receiveBody(ctx, t, stream))
+
+	require.Never(t, func() bool { return streamsHeld(p) != 1 }, 200*time.Millisecond, 10*time.Millisecond,
+		"the server is still answering")
+
+	close(proceed)
+	assert.Equal(t, "2", receiveBody(ctx, t, stream))
+	assert.Equal(t, "3", receiveBody(ctx, t, stream))
+	_, err = stream.ReceiveMessage(ctx)
+	assert.ErrorIs(t, err, io.EOF)
+	assert.Eventually(t, func() bool { return streamsHeld(p) == 0 }, 5*time.Second, 10*time.Millisecond,
+		"the server has ended the call")
+}
+
+// A read ahead is part of the RPC: when the caller's context ends the RPC, the
+// slot is given back, and the read ahead ends too (the package's goleak check
+// fails the run if it does not). The caller that comes back for the next
+// message is told how the call ended.
+func TestStreamCancelledWhileItIsReadAheadGivesBackItsStreamSlot(t *testing.T) {
+	out := serveStream(t, streamHandlerFunc(func(s *transport.ServerStream) error {
+		if _, err := s.ReceiveMessage(s.Context()); err != nil {
+			return err
+		}
+		if err := s.SendMessage(s.Context(), streamMessage("1")); err != nil {
+			return err
+		}
+		<-s.Context().Done()
+		return s.Context().Err()
+	}))
+	p := peerOf(t, out)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	stream, err := out.CallStream(ctx, rawStreamRequest())
+	require.NoError(t, err)
+	require.NoError(t, stream.SendMessage(ctx, streamMessage("request")))
+	require.NoError(t, stream.Close(ctx))
+	assert.Equal(t, "1", receiveBody(ctx, t, stream))
+	require.EqualValues(t, 1, streamsHeld(p))
+
+	cancel()
+
+	assert.Eventually(t, func() bool { return streamsHeld(p) == 0 }, 5*time.Second, 10*time.Millisecond)
+	_, err = stream.ReceiveMessage(context.Background())
+	assert.True(t, yarpcerrors.IsCancelled(err), "got %v", err)
+}
+
+// recvScript scripts the reads of a grpc.ClientStream: the nth read waits for
+// gates[n] to be closed, if there is one, and returns results[n], or io.EOF
+// when there are no more. It counts the reads, and those in flight at once.
+type recvScript struct {
+	results []recvResult
+	gates   map[int]chan struct{}
+
+	mu          sync.Mutex
+	reads       int
+	inFlight    int
+	maxInFlight int
+}
+
+func messages(bodies ...string) []recvResult {
+	results := make([]recvResult, len(bodies))
+	for i, body := range bodies {
+		results[i] = recvResult{msg: []byte(body)}
+	}
+	return results
+}
+
+func (s *recvScript) recvMsg(m any) error {
+	s.mu.Lock()
+	n := s.reads
+	s.reads++
+	s.inFlight++
+	s.maxInFlight = max(s.maxInFlight, s.inFlight)
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.inFlight--
+		s.mu.Unlock()
+	}()
+
+	if gate := s.gates[n]; gate != nil {
+		<-gate
+	}
+	if n >= len(s.results) {
+		return io.EOF
+	}
+	*(m.(*[]byte)) = s.results[n].msg
+	return s.results[n].err
+}
+
+func (s *recvScript) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reads
+}
+
+func (s *recvScript) mostInFlight() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.maxInFlight
+}
+
+func scriptedClientStream(s *recvScript) *clientStream {
+	cs, _ := newTestClientStream(&mockGRPCClientStream{recvMsgFunc: s.recvMsg})
+	return cs
+}
+
+type received struct {
+	body string
+	err  error
+}
+
+// receiveAsync receives a message from cs in the background, and returns the
+// channel its outcome is sent on.
+func receiveAsync(cs *clientStream) <-chan received {
+	c := make(chan received, 1)
+	go func() {
+		msg, err := cs.ReceiveMessage(context.Background())
+		if err != nil {
+			c <- received{err: err}
+			return
+		}
+		body, err := io.ReadAll(msg.Body)
+		c <- received{body: string(body), err: err}
+	}()
+	return c
+}
+
+func outcome(t *testing.T, c <-chan received) received {
+	t.Helper()
+	select {
+	case r := <-c:
+		return r
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "ReceiveMessage did not return")
+		return received{}
+	}
+}
+
+func receiveFrom(t *testing.T, cs *clientStream) received {
+	t.Helper()
+	return outcome(t, receiveAsync(cs))
+}
+
+// A bidirectional call may take its time answering, or never answer, and what
+// it is not asked for must not be read from it: nothing is read ahead until the
+// caller has half-closed the stream.
+func TestClientStreamReadsAheadOnlyOnceHalfClosed(t *testing.T) {
+	script := &recvScript{results: messages("a", "b")}
+	cs := scriptedClientStream(script)
+
+	assert.Equal(t, "a", receiveFrom(t, cs).body)
+	assert.Never(t, func() bool { return script.count() > 1 }, 100*time.Millisecond, 5*time.Millisecond,
+		"the stream is open for sending")
+
+	require.NoError(t, cs.Close(context.Background()))
+	assert.Equal(t, "b", receiveFrom(t, cs).body)
+	assert.Eventually(t, func() bool { return script.count() == 3 }, 5*time.Second, 5*time.Millisecond,
+		"the stream is half-closed")
+}
+
+func TestClientStreamReadsOneMessageAhead(t *testing.T) {
+	script := &recvScript{results: messages("a", "b", "c")}
+	cs := scriptedClientStream(script)
+	require.NoError(t, cs.Close(context.Background()))
+
+	assert.Equal(t, "a", receiveFrom(t, cs).body)
+	assert.Eventually(t, func() bool { return script.count() == 2 }, 5*time.Second, 5*time.Millisecond,
+		"b is read ahead")
+	assert.Never(t, func() bool { return script.count() > 2 }, 100*time.Millisecond, 5*time.Millisecond,
+		"and nothing beyond it")
+
+	assert.Equal(t, "b", receiveFrom(t, cs).body)
+	assert.Equal(t, "c", receiveFrom(t, cs).body)
+	assert.ErrorIs(t, receiveFrom(t, cs).err, io.EOF, "the end was read ahead")
+	assert.Never(t, func() bool { return script.count() > 4 }, 100*time.Millisecond, 5*time.Millisecond,
+		"nothing is read ahead of the end")
+
+	assert.ErrorIs(t, receiveFrom(t, cs).err, io.EOF, "an ended stream says so again")
+	assert.Equal(t, 5, script.count())
+}
+
+// grpc-go does not allow a stream to be read from two goroutines at once, so a
+// receive that finds a read ahead in flight waits for it.
+func TestClientStreamHasOneReadInFlightAtATime(t *testing.T) {
+	release := make(chan struct{})
+	script := &recvScript{
+		results: messages("a", "b"),
+		gates:   map[int]chan struct{}{1: release},
+	}
+	cs := scriptedClientStream(script)
+	require.NoError(t, cs.Close(context.Background()))
+
+	assert.Equal(t, "a", receiveFrom(t, cs).body)
+	require.Eventually(t, func() bool { return script.count() == 2 }, 5*time.Second, 5*time.Millisecond,
+		"the read ahead is waiting for its message")
+
+	next := receiveAsync(cs)
+	assert.Never(t, func() bool { return script.count() > 2 }, 100*time.Millisecond, 5*time.Millisecond,
+		"the receive waits for the read ahead, it does not read as well")
+	select {
+	case r := <-next:
+		require.FailNow(t, "the receive returned before the read ahead did", "%v", r)
+	default:
+	}
+
+	close(release)
+	assert.Equal(t, "b", outcome(t, next).body)
+	assert.Equal(t, 1, script.mostInFlight())
+}
+
+// The stream may be half-closed by one goroutine while another is receiving.
+func TestClientStreamHalfClosedWhileReceivingReadsAhead(t *testing.T) {
+	release := make(chan struct{})
+	script := &recvScript{
+		results: messages("a", "b"),
+		gates:   map[int]chan struct{}{0: release},
+	}
+	cs := scriptedClientStream(script)
+
+	first := receiveAsync(cs)
+	require.Eventually(t, func() bool { return script.count() == 1 }, 5*time.Second, 5*time.Millisecond,
+		"the receive is waiting for its message")
+	require.NoError(t, cs.Close(context.Background()))
+	close(release)
+
+	assert.Equal(t, "a", outcome(t, first).body)
+	assert.Eventually(t, func() bool { return script.count() == 2 }, 5*time.Second, 5*time.Millisecond,
+		"b is read ahead")
+	assert.Equal(t, "b", receiveFrom(t, cs).body)
+	assert.Equal(t, 1, script.mostInFlight())
+}
+
+func TestClientStreamReturnsTheErrorOfAReadAhead(t *testing.T) {
+	script := &recvScript{results: []recvResult{
+		{msg: []byte("a")},
+		{err: status.Error(codes.Aborted, "server aborted")},
+	}}
+	cs := scriptedClientStream(script)
+	require.NoError(t, cs.Close(context.Background()))
+
+	assert.Equal(t, "a", receiveFrom(t, cs).body)
+	err := receiveFrom(t, cs).err
+	require.Error(t, err)
+	assert.True(t, yarpcerrors.IsAborted(err), "got %v", err)
+	assert.Never(t, func() bool { return script.count() > 2 }, 100*time.Millisecond, 5*time.Millisecond,
+		"nothing is read ahead of an error")
 }
