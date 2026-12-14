@@ -576,9 +576,10 @@ func (tc *TrackedConn) flushLocked() error {
 		tc.pendingSecond = false
 		tc.wpartialPending = true
 	} else if !tc.wpartialPending && !os.IsTimeout(err) {
-		// Not a timeout: the connection is broken, and the HTTP/2 server
-		// fails it on its own write error, so the frames are not retried.
-		// What it writes later can only fail too, so nothing is reordered.
+		// Not a timeout: the connection is broken, so the frames are not
+		// retried. What the HTTP/2 server writes later can only fail too, so
+		// nothing is reordered, and the wait of a shutdown or an idle close
+		// stays bounded by their timeouts.
 		tc.pending = nil
 		tc.pendingSecond = false
 	}

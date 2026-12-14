@@ -247,11 +247,18 @@ func IdleTimeout(timeout time.Duration) InboundOption {
 // stops reading so the socket writer blocks), the inbound stops reading, makes
 // a best-effort time-bounded write of any owed GOAWAY frames, and closes the
 // connection even if a stream is still open. In a hard close, the final GOAWAY
-// may not reach a peer that has stopped reading.
+// may not reach a peer that has stopped reading. Below 1 second, it
+// hard-closes a connection whose client does not acknowledge the PING before
+// the inbound falls back to injecting the GOAWAY at the next frame boundary.
+// With a Meter, the transport counts idle closes in
+// http2_inbound_idle_closes_total, and hard closes in
+// http2_inbound_idle_hard_closes_total.
 //
 // Only applies when the HTTP/2 shutdown helper is enabled and IdleTimeout (or
-// ReadTimeout) is positive. Non-positive values use the default of 5 seconds.
-// If ReadTimeout is set and shorter, it bounds stalled request bodies earlier.
+// ReadTimeout) is positive. Once Stop begins, ShutdownTimeout bounds the
+// connections that are not closing once idle already. Non-positive values use
+// the default of 5 seconds. If ReadTimeout is set and shorter, it bounds
+// stalled request bodies earlier.
 func HTTP2IdleCloseTimeout(timeout time.Duration) InboundOption {
 	return func(i *Inbound) {
 		i.http2IdleCloseTimeout = timeout
@@ -455,6 +462,7 @@ func (i *Inbound) start() error {
 		i.shutdownHelper = intneth2.NewShutdownHelper(
 			intneth2.IdleTimeout(idleTimeout),
 			intneth2.IdleCloseTimeout(i.http2IdleCloseTimeout),
+			intneth2.IdleCloseCounters(i.transport.h2IdleCloses, i.transport.h2IdleHardCloses),
 		)
 		listener = intneth2.WrapListener(listener, i.shutdownHelper)
 	}

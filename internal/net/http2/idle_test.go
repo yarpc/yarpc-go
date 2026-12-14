@@ -34,6 +34,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/net/metrics"
 	xhttp2 "golang.org/x/net/http2"
 )
 
@@ -120,6 +121,16 @@ func lastStreamID(tc *TrackedConn) uint32 {
 	tc.idMu.Lock()
 	defer tc.idMu.Unlock()
 	return tc.lastStreamID
+}
+
+// newIdleCounters returns counters for a [TrackedConn] to count idle closes.
+func newIdleCounters(t *testing.T) idleCounters {
+	scope := metrics.New().Scope()
+	closes, err := scope.Counter(metrics.Spec{Name: "idle_closes", Help: "Idle closes."})
+	require.NoError(t, err)
+	hardCloses, err := scope.Counter(metrics.Spec{Name: "idle_hard_closes", Help: "Idle hard closes."})
+	require.NoError(t, err)
+	return idleCounters{closes: closes, hardCloses: hardCloses}
 }
 
 // goIdle reports the connection idle, as the HTTP/2 server does once its last
@@ -216,10 +227,10 @@ func TestTrackedConnIdleClose(t *testing.T) {
 
 	t.Run("first GOAWAY write error closes connection", func(t *testing.T) {
 		t.Parallel()
-		conn := &stubConn{err: os.ErrDeadlineExceeded}
+		conn := &stubConn{err: errWrite}
 		tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
 		tc.idleTimeout = noIdleTimeout
-		tc.idleCloseTimeout = 200 * time.Millisecond
+		tc.idleCloseTimeout = noIdleTimeout // the watchdog must not be what closes it
 		tc.tracked.Store(true)
 		tc.prefaceSent = true
 		tc.lmu.Lock()
@@ -236,6 +247,71 @@ func TestTrackedConnIdleClose(t *testing.T) {
 		awaitDone(t, done, "closeIdle must return promptly on first GOAWAY write error")
 		assert.True(t, tc.isClosed(), "first GOAWAY write error must close the connection instead of leaving idle.closing wedged")
 		assert.True(t, tc.readStopped.Load(), "first GOAWAY write error must stop reading")
+	})
+
+	t.Run("first GOAWAY write timeout keeps it pending", func(t *testing.T) {
+		t.Parallel()
+		conn := &shortWriteReadConn{
+			reads: [][]byte{
+				append([]byte(xhttp2.ClientPreface), settingsFrame()...),
+				pingAck,
+			},
+		}
+		tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+		tc.idleTimeout = noIdleTimeout
+		tc.idleCloseTimeout = noIdleTimeout
+		t.Cleanup(func() { _ = tc.Close() })
+
+		_, err := tc.Read(make([]byte, 256))
+		require.NoError(t, err)
+		require.True(t, tc.tracked.Load())
+		_, err = tc.Write(settingsFrame())
+		require.NoError(t, err)
+
+		// The write of the first GOAWAY + PING times out, writing nothing.
+		conn.setLimit(0, os.ErrDeadlineExceeded)
+		done := startCloseIdle(tc)
+		require.Eventually(t, func() bool {
+			tc.wmu.Lock()
+			defer tc.wmu.Unlock()
+			return tc.goAway == goAwayFirst && len(tc.pending) > 0
+		}, waitFor, time.Millisecond, "a timed-out first GOAWAY must stay pending")
+
+		// The next write of the HTTP/2 server writes it.
+		_, err = tc.Write(rawFrame(xhttp2.FrameSettings, xhttp2.FlagSettingsAck, 0, nil))
+		require.NoError(t, err)
+		require.True(t, tc.firstFlushed.Load())
+
+		// The client acknowledges the PING: the GOAWAY is injected.
+		n, err := tc.Read(make([]byte, 256))
+		require.NoError(t, err, "a timed-out first GOAWAY write must not close the connection")
+		require.Equal(t, len(pingAck), n)
+		buf := make([]byte, 256)
+		n, err = tc.Read(buf)
+		require.NoError(t, err)
+		require.Equal(t, clientGoAway, buf[:n])
+		awaitDone(t, done, "must be done once the GOAWAY is injected")
+		assert.False(t, tc.isClosed())
+	})
+
+	t.Run("server GOAWAY written already", func(t *testing.T) {
+		t.Parallel()
+		p := newIdlePipe(t, noIdleTimeout, headersFrame(1))
+
+		// The first GOAWAY + PING go before the GOAWAY of the HTTP/2 server.
+		p.serverGoAway(1)
+		assert.Equal(t, uint32(maxStreamID), p.readGoAway(t))
+		p.readPing(t)
+		assert.Equal(t, uint32(1), p.readGoAway(t))
+
+		done := startCloseIdle(p.tc)
+		select {
+		case <-done:
+		case <-time.After(pingAckTimeout / 2):
+			require.FailNow(t, "must not wait for the PING ACK once the HTTP/2 server wrote its GOAWAY")
+		}
+		assert.Equal(t, injectNone, p.tc.idle.inject.Load(), "closing is up to the HTTP/2 server")
+		assert.False(t, p.tc.isClosed())
 	})
 
 	t.Run("watchdog stays armed until queued first GOAWAY flushes", func(t *testing.T) {
@@ -433,6 +509,51 @@ func TestTrackedConnIdleClose(t *testing.T) {
 			awaitDone(t, done, "closeIdle must complete once recovered write flushes firstGoAway")
 			assert.False(t, tc.isClosed(), "must not hard-close an active connection after transient flush timeout")
 			assert.True(t, tc.firstFlushed.Load())
+		})
+
+		t.Run("PING ACK timeout starts once the queued first GOAWAY flushes", func(t *testing.T) {
+			t.Parallel()
+			conn := newBlockingWriteConn(append([]byte(xhttp2.ClientPreface), settingsFrame()...))
+			tc := newTrackedConn(conn, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+			tc.idleTimeout = noIdleTimeout
+			tc.idleCloseTimeout = 4 * pingAckTimeout
+			t.Cleanup(func() { _ = tc.Close() })
+
+			_, err := tc.Read(make([]byte, 256))
+			require.NoError(t, err)
+			require.True(t, tc.tracked.Load())
+			_, err = tc.Write(settingsFrame())
+			require.NoError(t, err)
+			partialFrame := rawFrame(xhttp2.FramePing, 0, 0, make([]byte, 8))
+			_, err = tc.Write(partialFrame[:len(partialFrame)-1])
+			require.NoError(t, err)
+
+			done := startCloseIdle(tc)
+			require.Eventually(t, func() bool {
+				tc.wmu.Lock()
+				defer tc.wmu.Unlock()
+				return tc.goAway == goAwayFirst && len(tc.pending) > 0
+			}, waitFor, time.Millisecond)
+
+			// Queued for longer than the client has to acknowledge the PING.
+			time.Sleep(pingAckTimeout + pingAckTimeout/4)
+			require.False(t, tc.firstFlushed.Load())
+			assert.Equal(t, injectNone, tc.idle.inject.Load(),
+				"the PING ACK must not time out before the PING is written")
+
+			flushed := time.Now()
+			_, err = tc.Write(partialFrame[len(partialFrame)-1:])
+			require.NoError(t, err)
+			require.True(t, tc.firstFlushed.Load())
+			require.Eventually(t, func() bool {
+				return tc.idle.inject.Load() == injectWanted
+			}, waitFor, time.Millisecond, "the PING ACK must time out")
+			assert.GreaterOrEqual(t, time.Since(flushed), pingAckTimeout,
+				"the client must have pingAckTimeout to acknowledge the PING once written")
+
+			// Never at a frame boundary with no stream open: closeIdle closes.
+			awaitDone(t, done, "must be done once closed")
+			assert.True(t, tc.isClosed())
 		})
 	})
 
@@ -787,6 +908,46 @@ func TestTrackedConnIdleClose(t *testing.T) {
 		awaitDone(t, done, "must be done once closed")
 	})
 
+	t.Run("counts closes", func(t *testing.T) {
+		t.Run("graceful", func(t *testing.T) {
+			t.Parallel()
+			counters := newIdleCounters(t)
+			p := newH2PipeWith(t, func(tc *TrackedConn) {
+				tc.idleTimeout = noIdleTimeout
+				tc.idleCounters = counters
+			}, settingsFrame(), headersFrame(1))
+
+			done := startCloseIdle(p.tc)
+			assert.Equal(t, uint32(maxStreamID), p.readGoAway(t))
+			p.readPing(t)
+			p.send(t, pingAck)
+			p.awaitServed(t, settingsFrame(), headersFrame(1), pingAck, clientGoAway)
+			awaitDone(t, done, "must be done once the GOAWAY is injected")
+			p.tc.abortIdle() // a no-op once handed off to the HTTP/2 server
+			assert.Equal(t, int64(1), counters.closes.Load(), "must count the idle close")
+			assert.Zero(t, counters.hardCloses.Load(), "must not count a graceful idle close as a hard close")
+		})
+
+		t.Run("hard", func(t *testing.T) {
+			t.Parallel()
+			counters := newIdleCounters(t)
+			p := newH2PipeWith(t, func(tc *TrackedConn) {
+				tc.idleTimeout = noIdleTimeout
+				tc.idleCloseTimeout = 100 * time.Millisecond
+				tc.idleCounters = counters
+			}, settingsFrame(), headersFrame(1))
+
+			done := startCloseIdle(p.tc)
+			assert.Equal(t, uint32(maxStreamID), p.readGoAway(t))
+			p.readPing(t)
+			assert.Equal(t, uint32(1), p.readGoAway(t))
+			p.readEOF(t)
+			awaitDone(t, done, "must be done once closed")
+			assert.Equal(t, int64(1), counters.closes.Load(), "must count the idle close")
+			assert.Equal(t, int64(1), counters.hardCloses.Load(), "must count the hard close")
+		})
+	})
+
 	t.Run("PING ACK late before client SETTINGS", func(t *testing.T) {
 		t.Parallel()
 		// Start with only the client preface (no SETTINGS frame yet).
@@ -989,6 +1150,53 @@ func TestTrackedConnIdleClose(t *testing.T) {
 		done := startCloseIdle(p.tc)
 		awaitDone(t, done, "must be done once the GOAWAY was already injected")
 		p.awaitServed(t, settingsFrame(), headersFrame(1), pingAck, clientGoAway)
+		assert.False(t, p.tc.idle.closing.Load(), "must leave closing to the shutdown")
+	})
+
+	t.Run("shutdown stops closing once idle", func(t *testing.T) {
+		t.Run("stops the idle timeout", func(t *testing.T) {
+			t.Parallel()
+			p := newIdlePipe(t, noIdleTimeout, headersFrame(1))
+
+			goIdle(p.tc)
+			require.True(t, p.tc.startShutdown())
+			assert.False(t, p.tc.idle.timer.Stop(), "must stop the idle timeout once shutting down")
+		})
+
+		t.Run("Idle does not start the idle timeout", func(t *testing.T) {
+			t.Parallel()
+			p := newIdlePipe(t, noIdleTimeout, headersFrame(1))
+
+			require.True(t, p.tc.startShutdown())
+			goIdle(p.tc)
+			assert.Nil(t, p.tc.idle.timer, "must not start the idle timeout once shutting down")
+		})
+
+		t.Run("Idle does not restart the idle timeout", func(t *testing.T) {
+			t.Parallel()
+			p := newIdlePipe(t, noIdleTimeout, headersFrame(1))
+
+			goIdle(p.tc)
+			require.True(t, p.tc.startShutdown())
+			goIdle(p.tc)
+			assert.False(t, p.tc.idle.timer.Stop(), "must not restart the idle timeout once shutting down")
+		})
+
+		t.Run("idle timeout firing as shutdown starts", func(t *testing.T) {
+			t.Parallel()
+			p := newH2PipeWith(t, func(tc *TrackedConn) {
+				tc.idleTimeout = noIdleTimeout
+				tc.idleCloseTimeout = 50 * time.Millisecond
+			}, settingsFrame(), headersFrame(1))
+
+			goIdle(p.tc)
+			require.True(t, p.tc.startShutdown())
+			done := startCloseIdle(p.tc)
+			awaitDone(t, done, "must not close once idle while shutting down")
+			assert.False(t, p.tc.idle.closing.Load(), "must leave closing to the shutdown")
+			p.assertSilent(t, 4*p.tc.idleCloseTimeout, "must neither write a GOAWAY nor close past idleCloseTimeout")
+			assert.False(t, p.tc.isClosed())
+		})
 	})
 
 	t.Run("not closing once idle", func(t *testing.T) {
@@ -1495,17 +1703,24 @@ func (e *netTimeoutError) Error() string { return "read: " + e.err.Error() }
 func (e *netTimeoutError) Unwrap() error { return e.err }
 
 func TestShutdownHelperIdleTimeout(t *testing.T) {
+	counters := newIdleCounters(t)
 	tests := []struct {
 		desc          string
 		opts          []ShutdownHelperOption
 		wantIdle      time.Duration
 		wantIdleClose time.Duration
+		wantCounters  idleCounters
 	}{
 		{
-			desc:          "set",
-			opts:          []ShutdownHelperOption{IdleTimeout(time.Minute), IdleCloseTimeout(3 * time.Second)},
+			desc: "set",
+			opts: []ShutdownHelperOption{
+				IdleTimeout(time.Minute),
+				IdleCloseTimeout(3 * time.Second),
+				IdleCloseCounters(counters.closes, counters.hardCloses),
+			},
 			wantIdle:      time.Minute,
 			wantIdleClose: 3 * time.Second,
+			wantCounters:  counters,
 		},
 		{desc: "not set"},
 	}
@@ -1518,6 +1733,8 @@ func TestShutdownHelperIdleTimeout(t *testing.T) {
 			require.True(t, ok, "want a *TrackedConn, got %T", conn)
 			assert.Equal(t, tt.wantIdle, tc.idleTimeout)
 			assert.Equal(t, tt.wantIdleClose, tc.idleCloseTimeout)
+			assert.Same(t, tt.wantCounters.closes, tc.idleCounters.closes)
+			assert.Same(t, tt.wantCounters.hardCloses, tc.idleCounters.hardCloses)
 		})
 	}
 }
