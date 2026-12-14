@@ -218,6 +218,10 @@ func ReadHeaderTimeout(timeout time.Duration) InboundOption {
 }
 
 // ReadTimeout returns an InboundOption that sets the http.Server ReadTimeout
+//
+// If IdleTimeout is zero, ReadTimeout is also the idle timeout of HTTP/2
+// connections, and drives the graceful idle close of prior-knowledge h2c
+// connections described in IdleTimeout.
 func ReadTimeout(timeout time.Duration) InboundOption {
 	return func(i *Inbound) {
 		i.server.ReadTimeout = timeout
@@ -232,6 +236,17 @@ func WriteTimeout(timeout time.Duration) InboundOption {
 }
 
 // IdleTimeout returns an InboundOption that sets the http.Server IdleTimeout
+//
+// It is also the idle timeout of HTTP/2 connections; if it is zero,
+// ReadTimeout is used instead. When HTTP/2 and the HTTP/2 shutdown helper are
+// enabled (the default) and the TLS mode is Disabled, the inbound closes
+// prior-knowledge h2c connections that have had no open stream for that long
+// itself, instead of x/net/http2: it writes a GOAWAY and a PING, waits up to 1
+// second for the client's PING ACK, then hands the connection over to the
+// HTTP/2 server, which writes the final GOAWAY and closes the connection once
+// its streams finish. HTTP2IdleCloseTimeout bounds this close. Connections
+// upgraded from HTTP/1.1 (h2c Upgrade) and TLS connections keep x/net/http2's
+// own idle close.
 func IdleTimeout(timeout time.Duration) InboundOption {
 	return func(i *Inbound) {
 		i.server.IdleTimeout = timeout
