@@ -377,7 +377,32 @@ func (o *transportOptions) newTransport() *Transport {
 			// different metric name.
 		}),
 		h2ActivePeers: newH2ActivePeersGauge(o.meter, logger, o.serviceName),
+		h2IdleCloses: newH2IdleCloseCounter(o.meter, logger, o.serviceName,
+			"http2_inbound_idle_closes_total",
+			"Number of idle h2c connections that inbounds started closing gracefully, with two GOAWAY frames."),
+		h2IdleHardCloses: newH2IdleCloseCounter(o.meter, logger, o.serviceName,
+			"http2_inbound_idle_hard_closes_total",
+			"Number of idle h2c connections that inbounds started closing gracefully, then hard-closed, as HTTP2IdleCloseTimeout describes."),
 	}
+}
+
+// newH2IdleCloseCounter creates a counter of the idle h2c connections that
+// the inbounds of the transport close. It is created once here and shared by
+// every inbound, for the reason newH2ActivePeersGauge gives.
+func newH2IdleCloseCounter(meter *metrics.Scope, logger *zap.Logger, serviceName, name, help string) *metrics.Counter {
+	c, err := meter.Counter(metrics.Spec{
+		Name: name,
+		Help: help,
+		ConstTags: metrics.Tags{
+			"component": "yarpc",
+			"service":   serviceName,
+			"transport": "http",
+		},
+	})
+	if err != nil {
+		logger.Warn("failed to create http2 idle close counter", zap.String("name", name), zap.Error(err))
+	}
+	return c
 }
 
 // newH2ActivePeersGauge creates the gauge tracking how many peers have dialed
@@ -568,6 +593,11 @@ type Transport struct {
 	// connpool connection gauges track that). See newH2ActivePeersGauge for why
 	// it's created once here and shared by every peer rather than per peer.
 	h2ActivePeers *metrics.Gauge
+	// h2IdleCloses and h2IdleHardCloses count the idle h2c connections that
+	// inbounds start closing, and those of them they hard-close: see
+	// newH2IdleCloseCounter.
+	h2IdleCloses     *metrics.Counter
+	h2IdleHardCloses *metrics.Counter
 }
 
 var _ transport.Transport = (*Transport)(nil)

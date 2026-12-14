@@ -25,6 +25,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -67,7 +68,7 @@ func TestBufferedH2CRoundTrip(t *testing.T) {
 				_, err = w.Write(data)
 				assert.NoError(t, err)
 			})
-			server := httptest.NewUnstartedServer(newBufferedH2CHandler(handler, &http2.Server{}))
+			server := httptest.NewUnstartedServer(newBufferedH2CHandler(handler, &http2.Server{}, nil))
 			server.EnableHTTP2 = tt.http2
 			if tt.tls {
 				server.StartTLS()
@@ -125,7 +126,7 @@ func TestBufferedH2CUpgrade(t *testing.T) {
 	server := httptest.NewServer(newBufferedH2CHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, err := io.Copy(w, r.Body)
 		assert.NoError(t, err)
-	}), &http2.Server{}))
+	}), &http2.Server{}, nil))
 	t.Cleanup(server.Close)
 	conn, err := net.Dial("tcp", strings.TrimPrefix(server.URL, "http://"))
 	require.NoError(t, err)
@@ -169,4 +170,82 @@ func TestBufferedH2CUpgrade(t *testing.T) {
 		}
 	}
 	assert.Equal(t, body, received.String())
+}
+
+// hijackWriter is an [http.ResponseWriter] that hijacks conn, or fails with
+// err.
+type hijackWriter struct {
+	http.ResponseWriter
+	conn net.Conn
+	err  error
+}
+
+func (w *hijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if w.err != nil {
+		return nil, nil, w.err
+	}
+	return w.conn, bufio.NewReadWriter(bufio.NewReader(w.conn), bufio.NewWriter(w.conn)), nil
+}
+
+func TestServeH2CPriorKnowledge(t *testing.T) {
+	errHijack := errors.New("great sadness")
+	notCalled := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("must not serve requests")
+	})
+
+	t.Run("not hijackable", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		serveH2CPriorKnowledge(w, httptest.NewRequest("PRI", "*", nil), &http2.Server{}, nil, notCalled)
+		assert.Empty(t, w.Body.String())
+	})
+
+	t.Run("hijack fails", func(t *testing.T) {
+		w := &hijackWriter{ResponseWriter: httptest.NewRecorder(), err: errHijack}
+		serveH2CPriorKnowledge(w, httptest.NewRequest("PRI", "*", nil), &http2.Server{}, nil, notCalled)
+	})
+
+	t.Run("not the client preface", func(t *testing.T) {
+		server, client := net.Pipe()
+		go func() { _, _ = client.Write([]byte("XX\r\n\r\n")) }()
+		w := &hijackWriter{ResponseWriter: httptest.NewRecorder(), conn: server}
+		serveH2CPriorKnowledge(w, httptest.NewRequest("PRI", "*", nil), &http2.Server{}, nil, notCalled)
+		_, err := client.Read(make([]byte, 1))
+		assert.ErrorIs(t, err, io.EOF, "must close the connection")
+	})
+
+	t.Run("outside an http.Server", func(t *testing.T) {
+		server, client := net.Pipe()
+		t.Cleanup(func() { _ = client.Close() })
+		w := &hijackWriter{ResponseWriter: httptest.NewRecorder(), conn: server}
+		served := make(chan struct{})
+		go func() {
+			defer close(served)
+			serveH2CPriorKnowledge(w, httptest.NewRequest("PRI", "*", nil), &http2.Server{}, nil, notCalled)
+		}()
+
+		var preface bytes.Buffer
+		preface.WriteString("SM\r\n\r\n")
+		require.NoError(t, http2.NewFramer(&preface, nil).WriteSettings())
+		go func() { _, _ = client.Write(preface.Bytes()) }()
+		f, err := http2.NewFramer(nil, client).ReadFrame()
+		require.NoError(t, err)
+		assert.IsType(t, &http2.SettingsFrame{}, f, "must serve HTTP/2")
+
+		require.NoError(t, client.Close())
+		select {
+		case <-served:
+		case <-time.After(5 * time.Second):
+			t.Fatal("must stop serving once the client closes")
+		}
+	})
+}
+
+func TestH2CReadBufferWriterHijackFails(t *testing.T) {
+	errHijack := errors.New("great sadness")
+	w := &h2cReadBufferWriter{
+		ResponseWriter: httptest.NewRecorder(),
+		Hijacker:       &hijackWriter{err: errHijack},
+	}
+	_, _, err := w.Hijack()
+	assert.ErrorIs(t, err, errHijack)
 }
