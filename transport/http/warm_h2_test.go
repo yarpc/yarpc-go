@@ -21,9 +21,13 @@
 package http
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"net"
 	"net/http"
+	"runtime/pprof"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -267,6 +271,71 @@ func TestHTTP2OutboundWarmsItsPeerOnceTheTransportIsRunning(t *testing.T) {
 	awaitReadyConns(t, pool, 1)
 	assert.EqualValues(t, 1, s.accepted.Load())
 	assert.Zero(t, s.requests.Load(), "no request was sent: the connection answered a ping")
+}
+
+// Nothing waits for a transport to start on behalf of the peers it will warm:
+// Start warms them. A transport that is built and never started, as in the
+// tests of a service that builds its dispatcher and does not start it, then has
+// no goroutine for goleak to find.
+func TestWarmLeavesNoGoroutineWaitingForTheTransportToStart(t *testing.T) {
+	s := newRawH2Server(t)
+	tr := NewTransport()
+	t.Cleanup(func() { assert.NoError(t, tr.Stop()) })
+	out := tr.NewSingleOutbound(s.url(), UseHTTP2())
+	startOutbound(t, out)
+	p := peerFor(t, tr, s.addr())
+	require.True(t, p.h2WarmRequested.Load(), "the peer is to be warmed")
+
+	neverHappens(t, func() bool { return strings.Contains(goroutineStacks(), ").warmH2Pool(") }, 100*time.Millisecond,
+		"no goroutine waits to warm the peer")
+
+	require.NoError(t, tr.Start())
+	awaitReadyConns(t, awaitPool(t, p), 1)
+}
+
+// Peers retained before, while and after the transport starts are all warmed,
+// each once.
+func TestWarmCoversPeersWhateverTheirTimingAgainstTheTransportStart(t *testing.T) {
+	const peers = 16
+	s := newRawH2Server(t)
+	for round := range 10 {
+		d := newScriptedDest(s.addr())
+		tr := NewTransport(DialContext(d.dialContext))
+		outs := make([]*Outbound, peers)
+		for i := range outs {
+			// The dial goes to the destination whatever the address.
+			outs[i] = tr.NewSingleOutbound(fmt.Sprintf("http://127.0.0.1:%d", 20000+i), UseHTTP2())
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(peers + 1)
+		go func() {
+			defer wg.Done()
+			assert.NoError(t, tr.Start())
+		}()
+		for _, out := range outs {
+			go func() {
+				defer wg.Done()
+				assert.NoError(t, out.Start())
+			}()
+		}
+		wg.Wait()
+
+		require.Eventually(t, func() bool { return d.dials.Load() >= peers }, 5*time.Second, time.Millisecond,
+			"round %d: a peer was not warmed", round)
+		neverHappens(t, func() bool { return d.dials.Load() > peers }, 20*time.Millisecond,
+			"a peer is warmed once")
+		for _, out := range outs {
+			assert.NoError(t, out.Stop())
+		}
+		stopWithin(t, tr, 5*time.Second)
+	}
+}
+
+func goroutineStacks() string {
+	var stacks bytes.Buffer
+	_ = pprof.Lookup("goroutine").WriteTo(&stacks, 2)
+	return stacks.String()
 }
 
 func TestHTTP2OutboundWarmsItsPeerWhenTheTransportIsAlreadyRunning(t *testing.T) {

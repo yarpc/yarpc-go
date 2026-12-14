@@ -235,32 +235,44 @@ func (p *httpPeer) h2PoolForUse() (*connpool.Pool[*http2.ClientConn], error) {
 	return pool, nil
 }
 
-// warmH2 starts, once per peer, a background goroutine that dials the peer's
-// HTTP/2 pool as soon as the transport is running, so the first request does
-// not pay for the dial. It is called with the transport's lock held when an
-// HTTP/2 outbound retains the peer; peers used only by HTTP/1 outbounds are
-// not warmed, since they may not speak HTTP/2.
+// warmH2 asks, once per peer, for the peer's HTTP/2 pool to be dialed as soon
+// as the transport is running, so the first request does not pay for the dial.
+// It is called with the transport's lock held when an HTTP/2 outbound retains
+// the peer; peers used only by HTTP/1 outbounds are not warmed, since they may
+// not speak HTTP/2.
+//
+// Before the transport starts it only records the request: Transport.Start
+// warms the peers that asked. That way a transport that is never started has
+// no goroutine waiting for it to.
 func (p *httpPeer) warmH2() {
 	if !p.h2WarmRequested.CompareAndSwap(false, true) {
 		return
 	}
+	if p.transport.h2WarmStarted {
+		p.startWarmH2()
+	}
+}
+
+// startWarmH2 starts the goroutine that warms the peer's HTTP/2 pool. The
+// transport lock is held, and the transport is starting or running.
+func (p *httpPeer) startWarmH2() {
 	p.transport.connectorsGroup.Add(1)
 	go p.warmH2Pool()
 }
 
-// warmH2Pool waits for the transport to start, then creates the pool and
-// calls Pool.Warm. A failed warm-up leaves the pool empty, as if it had not
-// been warmed.
+// warmH2Pool creates the pool and calls Pool.Warm once the transport is
+// running. A failed warm-up leaves the pool empty, as if it had not been
+// warmed.
 func (p *httpPeer) warmH2Pool() {
 	defer p.transport.connectorsGroup.Done()
-	// Transport.Stop waits on connectorsGroup only after Stopping closes, so
-	// this select cannot block Stop.
+	// Started only once the transport is starting, so this does not wait for
+	// anyone to start it: Start is returning. Stop waits for Start before it
+	// waits on connectorsGroup.
+	<-p.transport.once.Started()
 	select {
-	case <-p.transport.once.Started():
-	case <-p.transport.once.Stopping():
-		return
 	case <-p.released:
 		return
+	default:
 	}
 	if !p.transport.once.IsRunning() {
 		return

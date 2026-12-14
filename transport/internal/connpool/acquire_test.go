@@ -21,9 +21,12 @@
 package connpool
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"runtime"
+	"runtime/pprof"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -773,7 +776,122 @@ func TestPool_ReplenishStopsWhenThePoolStops(t *testing.T) {
 	require.Eventually(t, func() bool { return atomic.LoadInt32(&p.isScaling) == 1 }, 5*time.Second, time.Millisecond)
 
 	p.Stop()
-	p.Wait() // returns only if the refill stopped waiting
+	p.Wait()
+
+	assert.False(t, refillWaiting(p), "the wait is over")
+	assert.Zero(t, atomic.LoadInt32(&p.isScaling), "the refill gave up the scaling slot")
+}
+
+// refillWaiting reports whether a refill is waiting out the dial backoff.
+func refillWaiting(p *Pool[*fakeConn]) bool {
+	p.waitMu.Lock()
+	defer p.waitMu.Unlock()
+	return p.refillTimer != nil
+}
+
+// refillWorkers is how many goroutines are running a refill started by
+// Replenish.
+func refillWorkers() int {
+	var stacks bytes.Buffer
+	_ = pprof.Lookup("goroutine").WriteTo(&stacks, 2)
+	return strings.Count(stacks.String(), ").Replenish.func1(")
+}
+
+// A refill that waits out the backoff is a timer, not a goroutine that is parked
+// for as long as the backoff lasts, which can be 30 seconds. A pool whose peer is
+// down, and that is never stopped, as in the tests of a service that starts a
+// transport and leaves it running, then has no goroutine for goleak to find.
+func TestPool_ReplenishWaitingOutTheBackoffParksNoGoroutine(t *testing.T) {
+	withDialBackoff(t, time.Hour, time.Hour)
+	g := newGatedDial()
+	g.failWith(errors.New("connection refused"))
+	p := startedPool(t, baseConfig(), g.dial)
+
+	p.Replenish()
+	require.Eventually(t, func() bool { return g.dials.Load() == 1 }, 5*time.Second, time.Millisecond)
+	assert.Equal(t, 1, refillWorkers(), "the refill is a goroutine while it dials")
+
+	g.open() // the dial fails
+	require.Eventually(t, func() bool { return refillWaiting(p) }, 5*time.Second, time.Millisecond,
+		"the refill waits out the backoff")
+	require.Eventually(t, func() bool { return refillWorkers() == 0 }, 5*time.Second, time.Millisecond,
+		"and that is not a goroutine")
+	assert.EqualValues(t, 1, atomic.LoadInt32(&p.isScaling), "it still holds the scaling slot")
+}
+
+// A change in the pool cuts the wait short, and the refill looks again: here a
+// connection that became ready has ended the backoff.
+func TestPool_ReplenishWaitingOutTheBackoffDialsAtOnceWhenTheBackoffEnds(t *testing.T) {
+	withDialBackoff(t, time.Hour, time.Hour)
+	dial, n := dialCounter()
+	p := startedPool(t, baseConfig(), dial)
+	p.backoff.fail(time.Now(), errors.New("connection refused"))
+	p.Replenish()
+	require.Eventually(t, func() bool { return refillWaiting(p) }, 5*time.Second, time.Millisecond)
+
+	p.backoff.succeed()
+	p.notify()
+
+	require.Eventually(t, func() bool { return len(p.LoadConns()) == 1 }, 5*time.Second, time.Millisecond,
+		"the refill did not wait for the hour")
+	settled(t, p)
+	assert.EqualValues(t, 1, n.Load())
+	assert.False(t, refillWaiting(p))
+}
+
+// The end of the backoff, changes in the pool and the stopping of the pool can
+// come in any order while a refill waits. Whichever does, the pool stops, and
+// nothing keeps the scaling slot or a timer.
+func TestPool_ReplenishWaitingOutTheBackoffSurvivesChangesAndStopInAnyOrder(t *testing.T) {
+	withDialBackoff(t, time.Millisecond, 2*time.Millisecond)
+	dial := func(context.Context) (*fakeConn, error) { return nil, errors.New("connection refused") }
+	for i := range 200 {
+		p := newPoolWithDial(fixedConfig(baseConfig()), dial)
+		require.NoError(t, p.Start(0, false))
+		p.Replenish()
+
+		var wg sync.WaitGroup
+		for range 3 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 20 {
+					p.notify()
+					runtime.Gosched()
+				}
+			}()
+		}
+		time.Sleep(time.Duration(i%5) * 200 * time.Microsecond)
+		p.Stop()
+		wg.Wait()
+		p.Wait()
+
+		require.Eventually(t, func() bool { return atomic.LoadInt32(&p.isScaling) == 0 && !refillWaiting(p) },
+			5*time.Second, time.Millisecond, "iteration %d", i)
+	}
+}
+
+// The refill looks at the pool, and then arms its timer. A change in between,
+// which finds no timer to wake, must be seen when the timer is armed: it keeps
+// the refill from waiting on what it saw.
+func TestPool_WaitOutBackoffDoesNotWaitAfterAChangeItHasNotSeen(t *testing.T) {
+	dial, _ := dialCounter()
+	p := startedPool(t, baseConfig(), dial)
+	atomic.StoreInt32(&p.isScaling, 1) // as the refill holds it
+	seen := p.changeCount()
+	p.notify()
+
+	assert.False(t, p.waitOutBackoff(time.Hour, seen), "the pool has changed since")
+	assert.False(t, refillWaiting(p))
+
+	assert.True(t, p.waitOutBackoff(time.Hour, p.changeCount()))
+	assert.True(t, refillWaiting(p))
+
+	p.Stop()
+	p.Wait()
+	assert.False(t, refillWaiting(p))
+	assert.False(t, p.waitOutBackoff(time.Hour, p.changeCount()), "a pool that is stopping does not wait")
+	assert.False(t, refillWaiting(p))
 }
 
 func TestPool_ReplenishAfterStopDoesNothing(t *testing.T) {

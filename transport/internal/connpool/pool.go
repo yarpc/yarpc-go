@@ -151,7 +151,9 @@ type Pool[T Conn] struct {
 	// isScaling is a CAS-guarded single-flight flag: at most one scale-up
 	// goroutine runs at a time, and its being set also tells CleanupIdleConns
 	// to hold off closing idle connections that TryScaleUp might reactivate.
-	// That one goroutine dials up to maxParallelDials connections at once.
+	// That one goroutine dials up to maxParallelDials connections at once. A
+	// refill that is waiting out the dial backoff keeps it set with no
+	// goroutine, only refillTimer.
 	isScaling              int32
 	atMaxConnectionsLogged atomic.Bool
 
@@ -166,9 +168,18 @@ type Pool[T Conn] struct {
 	// waitC is closed and reset by notify whenever something an AcquireConn
 	// waiter may care about changes (a connection is added, becomes ready or
 	// is removed, a dial finishes). Allocated lazily by waiter. Guarded by
-	// waitMu.
+	// waitMu, as are changes and refillTimer below.
 	waitMu sync.Mutex
 	waitC  chan struct{}
+
+	// changes counts notify calls, so that a refill can tell whether the pool
+	// changed between its looking at it and its arming refillTimer.
+	changes uint64
+
+	// refillTimer is set while a refill waits out the dial backoff. The
+	// refill holds isScaling for the wait but no goroutine: the timer resumes
+	// it when the backoff ends, or notify does when the pool changes first.
+	refillTimer *time.Timer
 
 	// monitorStarted ensures the scaling monitor is started at most once.
 	monitorStarted atomic.Bool
@@ -231,6 +242,7 @@ func (p *Pool[T]) Start(initialConnCount int, startMonitor bool) error {
 	go func() {
 		<-p.ctx.Done()
 		p.shutdownStarted.Store(true)
+		p.stopRefill()
 		for p.addingCount.Load() > 0 {
 			runtime.Gosched()
 		}
@@ -532,14 +544,21 @@ func (p *Pool[T]) waiter() <-chan struct{} {
 	return p.waitC
 }
 
-// notify wakes the callers waiting in AcquireConn.
+// notify wakes the callers waiting in AcquireConn, and a refill that is waiting
+// out the dial backoff, so that it looks at the pool again.
 func (p *Pool[T]) notify() {
 	p.waitMu.Lock()
 	c := p.waitC
 	p.waitC = nil
+	p.changes++
+	t := p.refillTimer
+	p.refillTimer = nil
 	p.waitMu.Unlock()
 	if c != nil {
 		close(c)
+	}
+	if t != nil && t.Stop() {
+		go p.resumeRefill()
 	}
 }
 

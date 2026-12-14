@@ -553,6 +553,10 @@ type Transport struct {
 	// the transport. They cannot be waited on inside releasePeer: it runs
 	// under a.lock, which other transport paths take.
 	releasedPoolWg sync.WaitGroup
+	// h2WarmStarted is set when the transport starts. Until then, peers that
+	// ask to be warmed only record the request, and Start warms them. Guarded
+	// by lock.
+	h2WarmStarted bool
 	// h2PoolsStopping freezes first-pool creation under lock before Stop
 	// snapshots the peers. h2PoolForUse publishes pools under the same lock, so
 	// every pool is either in the snapshot or tracked by releasedPoolWg.
@@ -583,8 +587,23 @@ var _ transport.Transport = (*Transport)(nil)
 // Start starts the HTTP transport.
 func (a *Transport) Start() error {
 	return a.once.Start(func() error {
-		return nil // Nothing to do
+		a.startH2Warming()
+		return nil
 	})
+}
+
+// startH2Warming warms the peers that HTTP/2 outbounds retained before the
+// transport started, and makes peers retained from now on warm as they are
+// retained (see httpPeer.warmH2).
+func (a *Transport) startH2Warming() {
+	a.lock.Lock()
+	defer a.lock.Unlock()
+	a.h2WarmStarted = true
+	for _, p := range a.peers {
+		if p.h2WarmRequested.Load() {
+			p.startWarmH2()
+		}
+	}
 }
 
 // Stop stops the HTTP transport.

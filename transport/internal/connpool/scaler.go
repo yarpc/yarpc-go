@@ -232,18 +232,29 @@ func (p *Pool[T]) Replenish() {
 	p.connWg.Add(1)
 	go func() {
 		defer p.connWg.Done()
-		for {
-			p.fillWanted.Store(false)
-			p.refill()
-			atomic.StoreInt32(&p.isScaling, 0)
-			if !p.fillWanted.Load() || p.ctx.Err() != nil {
-				return
-			}
-			if !atomic.CompareAndSwapInt32(&p.isScaling, 0, 1) {
-				return
-			}
-		}
+		p.runRefill()
 	}()
+}
+
+// runRefill runs refills for a worker that holds isScaling, and releases it
+// when there is nothing left to do. It goes round again for a Replenish that
+// came in while the slot was held. A refill that has to wait out the dial
+// backoff ends the worker without releasing the slot: its timer holds it and
+// calls runRefill again (see waitOutBackoff).
+func (p *Pool[T]) runRefill() {
+	for {
+		p.fillWanted.Store(false)
+		if p.refill() {
+			return
+		}
+		atomic.StoreInt32(&p.isScaling, 0)
+		if !p.fillWanted.Load() || p.ctx.Err() != nil {
+			return
+		}
+		if !atomic.CompareAndSwapInt32(&p.isScaling, 0, 1) {
+			return
+		}
+	}
 }
 
 // Warm dials the pool up to its floor once, in the background, so the first
@@ -283,16 +294,19 @@ func (p *Pool[T]) replenishIfWanted() {
 	}
 }
 
-// refill brings the pool up to its floor, waiting out the dial backoff between
-// attempts. The wait ends early on any pool change (see notify). Caller holds
-// isScaling, which also pauses CleanupIdleConns while refill waits.
-func (p *Pool[T]) refill() {
+// refill brings the pool up to its floor, going round while dialing is allowed.
+// It returns true if it left a timer to resume it when the dial backoff ends
+// (see waitOutBackoff): the pool is short and dialing is suspended. The caller
+// must then keep isScaling held. It returns false when it is done: the pool is
+// at its floor, short of room, or stopping. Caller holds isScaling, which also
+// pauses CleanupIdleConns while a refill waits.
+func (p *Pool[T]) refill() (waiting bool) {
 	for p.ctx.Err() == nil {
 		stalled := p.fill(true)
 		// Taken before the checks below so a change after them is not missed.
-		changed := p.waiter()
+		seen := p.changeCount()
 		if p.activeConnCount() >= ScaleDownFloor(p.Config()) {
-			return
+			return false
 		}
 		d, _ := p.backoff.remaining(time.Now())
 		if d <= 0 {
@@ -302,18 +316,69 @@ func (p *Pool[T]) refill() {
 			}
 			// Short because of MaxConnections, not dial failures. The next
 			// AcquireConn, Retire or monitor pass refills again.
-			return
+			return false
 		}
-		t := time.NewTimer(d)
-		select {
-		case <-t.C:
-		case <-changed:
-			t.Stop()
-		case <-p.ctx.Done():
-			t.Stop()
-			return
+		if p.waitOutBackoff(d, seen) {
+			return true
 		}
 	}
+	return false
+}
+
+// waitOutBackoff arms the timer that resumes the refill after d, and reports
+// whether it did. The wait is a timer rather than a parked goroutine, so a pool
+// that cannot reach its peer has no goroutine of its own for the backoff, which
+// grows to dialBackoffMax. A transport that is started and never stopped, as in
+// the tests of a service that leaves its dispatcher running, would otherwise
+// leave one for a goroutine-leak check to find.
+//
+// It arms nothing if the pool changed since the caller saw the change count
+// seen, because the caller's look at the pool is out of date and notify had no
+// timer to wake, or if the pool is stopping.
+func (p *Pool[T]) waitOutBackoff(d time.Duration, seen uint64) bool {
+	p.waitMu.Lock()
+	defer p.waitMu.Unlock()
+	if p.changes != seen || p.ctx.Err() != nil {
+		return false
+	}
+	p.refillTimer = time.AfterFunc(d, p.resumeRefill)
+	return true
+}
+
+// resumeRefill continues a refill that was waiting out the backoff. It runs in
+// the timer's goroutine, or in one that notify starts when the pool changes
+// first. The refill holds isScaling throughout.
+func (p *Pool[T]) resumeRefill() {
+	p.addingCount.Add(1)
+	if p.shutdownStarted.Load() || p.ctx.Err() != nil {
+		p.addingCount.Add(-1)
+		atomic.StoreInt32(&p.isScaling, 0)
+		return
+	}
+	p.connWg.Add(1)
+	p.addingCount.Add(-1)
+	defer p.connWg.Done()
+	p.runRefill()
+}
+
+// stopRefill ends the wait of a refill that is waiting out the backoff, and
+// releases the isScaling it held. A timer that has fired is left to
+// resumeRefill, which sees that the pool is stopping.
+func (p *Pool[T]) stopRefill() {
+	p.waitMu.Lock()
+	t := p.refillTimer
+	p.refillTimer = nil
+	p.waitMu.Unlock()
+	if t != nil && t.Stop() {
+		atomic.StoreInt32(&p.isScaling, 0)
+	}
+}
+
+// changeCount returns how many times notify has run.
+func (p *Pool[T]) changeCount() uint64 {
+	p.waitMu.Lock()
+	defer p.waitMu.Unlock()
+	return p.changes
 }
 
 // dialBatch dials up to min(n, maxParallelDials) connections concurrently and
