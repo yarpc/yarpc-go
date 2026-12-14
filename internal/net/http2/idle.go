@@ -30,6 +30,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"go.uber.org/net/metrics"
 )
 
 // States of the GOAWAY that a [TrackedConn] closing once idle injects into
@@ -70,6 +72,13 @@ type idleState struct {
 	abortOnce  sync.Once     // runs abortIdle at most once
 }
 
+// idleCounters count the connections that close once idle: see
+// IdleCloseCounters. Nil counters count nothing.
+type idleCounters struct {
+	closes     *metrics.Counter // closeIdle started closing
+	hardCloses *metrics.Counter // abortIdle closed, without handing off to the HTTP/2 server
+}
+
 // setUpIdleClose readies tc to close once idle for its idle timeout, once
 // the HTTP/2 server reports the connection idle: see ConnState.
 // Note: only thread-safe if tc.lmu is held, while tracking tc.
@@ -90,7 +99,8 @@ func (tc *TrackedConn) ClosesOnceIdle() bool {
 // the HTTP/2 server serving tc must report every change of state of the
 // connection, as it does to [net/http.Server.ConnState], and must not close
 // it once idle itself. Only [net/http.StateActive] and [net/http.StateIdle]
-// matter: an HTTP/2 connection is idle while it has no open stream.
+// matter: an HTTP/2 connection is idle while it has no open stream. Once tc
+// starts shutting down, it no longer closes once idle: the shutdown closes it.
 func (tc *TrackedConn) ConnState(state http.ConnState) {
 	if tc.idleTimeout <= 0 {
 		return // not closing once idle
@@ -107,7 +117,7 @@ func (tc *TrackedConn) ConnState(state http.ConnState) {
 	case http.StateIdle:
 		tc.lmu.Lock()
 		tc.idle.active.Store(false)
-		if tc.idle.enabled && !tc.isClosed() && !tc.idle.closing.Load() {
+		if tc.idle.enabled && !tc.isClosed() && !tc.idle.closing.Load() && !tc.shuttingDown.Load() {
 			tc.idle.deadline = time.Now().Add(tc.idleTimeout)
 			if tc.idle.timer == nil {
 				tc.idle.timer = time.AfterFunc(tc.idleTimeout, tc.closeIdle)
@@ -133,6 +143,12 @@ func (tc *TrackedConn) ConnState(state http.ConnState) {
 // takes the place of the second GOAWAY (see finishServerGoAwayLocked), serves
 // the streams left, and closes the connection.
 //
+// The client has pingAckTimeout to acknowledge the PING once the first GOAWAY
+// and the PING are written, which a write in progress may delay, or one that
+// timed out, until the next frame boundary. If the HTTP/2 server wrote a
+// GOAWAY of its own already, closing is up to it. Once tc starts shutting
+// down, closeIdle does nothing: the shutdown closes tc.
+//
 // If the PING ACK does not come in time, the reader injects the GOAWAY at
 // the next frame boundary, which it wakes up for. If it never gets to one,
 // with no stream open, tc stops reading, makes a best-effort write of the
@@ -147,13 +163,14 @@ func (tc *TrackedConn) ConnState(state http.ConnState) {
 // right in between.
 func (tc *TrackedConn) closeIdle() {
 	tc.lmu.Lock()
-	proceed := !tc.idle.active.Load() && !tc.isClosed() &&
+	proceed := !tc.idle.active.Load() && !tc.isClosed() && !tc.shuttingDown.Load() &&
 		!tc.idle.deadline.IsZero() && !time.Now().Before(tc.idle.deadline) &&
 		tc.idle.closing.CompareAndSwap(false, true)
 	tc.lmu.Unlock()
 	if !proceed {
 		return
 	}
+	tc.idleCounters.closes.Inc()
 
 	idleCloseTimeout := tc.idleCloseTimeout
 	if idleCloseTimeout <= 0 {
@@ -164,18 +181,24 @@ func (tc *TrackedConn) closeIdle() {
 	watchdog := time.AfterFunc(idleCloseTimeout, tc.abortIdle)
 	defer watchdog.Stop()
 
-	if tc.advance(goAwayFirst) != nil {
+	// As in drain, a write that timed out keeps the frames left pending, to
+	// write at the next frame boundary: only other errors break the connection.
+	over, err := tc.advanceFirst()
+	if err != nil && !os.IsTimeout(err) {
 		watchdog.Stop()
 		tc.stopReading()
 		_ = tc.Close()
 		return
 	}
+	if over {
+		return
+	}
+	tc.awaitFirstGoAwayFlushed()
 
 	pingTimer := time.NewTimer(pingAckTimeout)
 	select {
 	case <-tc.idle.injected:
 		pingTimer.Stop()
-		tc.awaitFirstGoAwayFlushed()
 		return
 	case <-tc.closed:
 		pingTimer.Stop()
@@ -189,7 +212,6 @@ func (tc *TrackedConn) closeIdle() {
 	for {
 		select {
 		case <-tc.idle.injected:
-			tc.awaitFirstGoAwayFlushed()
 			return
 		case <-tc.closed:
 			return
@@ -232,6 +254,7 @@ func (tc *TrackedConn) abortIdle() {
 		}
 		tc.readStopped.Store(true)
 		tc.rmu.Unlock()
+		tc.idleCounters.hardCloses.Inc()
 
 		if !tc.writeOwedFrames() {
 			_ = tc.conn.SetWriteDeadline(aLongTimeAgo)

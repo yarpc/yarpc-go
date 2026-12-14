@@ -54,6 +54,7 @@ type TrackedConn struct {
 	// Set on creation, by the listener.
 	idleTimeout      time.Duration // closes gracefully once idle for that long, if > 0: see ConnState
 	idleCloseTimeout time.Duration // caps closeIdle fallback wait after the first GOAWAY; <= 0 uses defaultIdleCloseTimeout
+	idleCounters     idleCounters  // count idle closes
 
 	// Only used by the goroutine reading (scanning and injection fields are
 	// synchronized with stopReading via rmu once tracked).
@@ -152,9 +153,18 @@ func (tc *TrackedConn) track() bool {
 
 // startShutdown marks a tracked connection as shutting down, so that Close
 // writes the GOAWAY frames still owed, and reports whether the caller must
-// now run [TrackedConn.drain]: only the first call does.
+// now run [TrackedConn.drain]: only the first call does. The shutdown takes
+// over from closing once idle, which does not start from then on.
 func (tc *TrackedConn) startShutdown() bool {
-	return tc.tracked.Load() && tc.shuttingDown.CompareAndSwap(false, true)
+	if !tc.tracked.Load() || !tc.shuttingDown.CompareAndSwap(false, true) {
+		return false
+	}
+	tc.lmu.Lock()
+	if tc.idle.timer != nil {
+		tc.idle.timer.Stop()
+	}
+	tc.lmu.Unlock()
+	return true
 }
 
 // done returns a channel that is closed once tc is closed.

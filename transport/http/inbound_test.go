@@ -1829,8 +1829,13 @@ func (h *blockingHandler) awaitEntered(t *testing.T) {
 // startBlockingInbound starts an inbound on a random local port, serving a
 // "block" procedure backed by the returned handler.
 func startBlockingInbound(t *testing.T, opts ...InboundOption) (*Inbound, *blockingHandler) {
+	return startBlockingInboundOn(t, NewTransport(), opts...)
+}
+
+// startBlockingInboundOn is startBlockingInbound, with an inbound of tr.
+func startBlockingInboundOn(t *testing.T, tr *Transport, opts ...InboundOption) (*Inbound, *blockingHandler) {
 	h := newBlockingHandler()
-	inbound := NewTransport().NewInbound("127.0.0.1:0", opts...)
+	inbound := tr.NewInbound("127.0.0.1:0", opts...)
 	inbound.SetRouter(newTestRouter([]transport.Procedure{{
 		Name:        "block",
 		HandlerSpec: transport.NewUnaryHandlerSpec(h),

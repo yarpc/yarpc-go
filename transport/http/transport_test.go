@@ -863,6 +863,27 @@ func TestNewH2ActivePeersGaugeRegistrationFailure(t *testing.T) {
 	})
 }
 
+// TestNewH2IdleCloseCounterRegistrationFailure covers newH2IdleCloseCounter's
+// error branch the same way: a registration failure leaves the counter nil,
+// which counts nothing.
+func TestNewH2IdleCloseCounterRegistrationFailure(t *testing.T) {
+	scope := metrics.New().Scope()
+	_, err := scope.Counter(metrics.Spec{
+		Name: "http2_inbound_idle_closes_total",
+		Help: "pre-registered to force a collision",
+		ConstTags: metrics.Tags{
+			"component": "yarpc",
+			"service":   "test-svc",
+			"transport": "http",
+		},
+	})
+	require.NoError(t, err)
+
+	tr := NewTransport(Meter(scope), ServiceName("test-svc"))
+	assert.Nil(t, tr.h2IdleCloses, "a registration failure should leave the counter nil")
+	assert.NotNil(t, tr.h2IdleHardCloses, "the other counter must still register")
+}
+
 func TestDialContext(t *testing.T) {
 	errMsg := "my custom dialer error message"
 	dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {

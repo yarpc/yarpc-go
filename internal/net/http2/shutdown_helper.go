@@ -27,6 +27,8 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"go.uber.org/net/metrics"
 )
 
 // ShutdownHelper is an interface that provides a shutdown callback intended
@@ -86,11 +88,26 @@ func IdleTimeout(d time.Duration) ShutdownHelperOption {
 // or stops reading so the socket writer blocks), the helper stops reading,
 // makes a best-effort time-bounded write of any owed GOAWAY frames, and
 // closes the connection even if a stream is still open. In a hard close, the
-// final GOAWAY may not reach a peer that has stopped reading. Non-positive
-// values use the default of 5 seconds.
+// final GOAWAY may not reach a peer that has stopped reading. Below 1 second,
+// it hard-closes a connection whose client does not acknowledge the PING
+// before it falls back to injecting the GOAWAY at the next frame boundary.
+// It does not apply once the helper begins shutting down, unless the
+// connection was closing once idle already. Non-positive values use the
+// default of 5 seconds.
 func IdleCloseTimeout(d time.Duration) ShutdownHelperOption {
 	return func(h *gracefulShutdownHelper) {
 		h.idleCloseTimeout = d
+	}
+}
+
+// IdleCloseCounters makes the helper count the connections that start
+// closing once idle in closes, and those of them that it then hard-closes,
+// as IdleCloseTimeout describes, in hardCloses. Then it shows when
+// connections stop closing once idle, as when the HTTP/2 server stops
+// reporting their state. Nil counters count nothing.
+func IdleCloseCounters(closes, hardCloses *metrics.Counter) ShutdownHelperOption {
+	return func(h *gracefulShutdownHelper) {
+		h.idleCounters = idleCounters{closes: closes, hardCloses: hardCloses}
 	}
 }
 
@@ -148,6 +165,7 @@ var _ listenerTracker = (*gracefulShutdownHelper)(nil)
 type gracefulShutdownHelper struct {
 	idleTimeout      time.Duration // set on creation, for connections to use: see IdleTimeout
 	idleCloseTimeout time.Duration // set on creation, for connections to use: see IdleCloseTimeout
+	idleCounters     idleCounters  // set on creation, for connections to use: see IdleCloseCounters
 
 	mu        sync.Mutex
 	conns     map[*TrackedConn]struct{}

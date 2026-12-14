@@ -43,6 +43,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
+	"go.uber.org/net/metrics"
 	yarpctls "go.uber.org/yarpc/api/transport/tls"
 	"go.uber.org/yarpc/internal/testtime"
 	"go.uber.org/yarpc/transport/internal/tls/testscenario"
@@ -714,6 +715,142 @@ func TestInboundH2CIdleTimeoutDuringStop(t *testing.T) {
 		"second GOAWAY must wait for the PING ACK until it times out, idle or not")
 	c.readUntilClosedWithoutRestart(t)
 	awaitStopped(t, stopErr)
+}
+
+// TestInboundH2CStopStopsIdleClose stops an inbound as its h2c connection is
+// idle, or goes idle while Stop drains it: from then on the shutdown, bounded
+// by ShutdownTimeout, closes the connection. Closing once idle must not start
+// as well, and hard-close it after HTTP2IdleCloseTimeout, cutting short a
+// stream that the client opens before it acknowledges the PING.
+func TestInboundH2CStopStopsIdleClose(t *testing.T) {
+	t.Parallel()
+
+	t.Run("idle as Stop begins", func(t *testing.T) {
+		t.Parallel()
+		// Stop must begin within idleTimeout of the connection going idle;
+		// together, both are shorter than the PING ACK timeout of the
+		// shutdown, 1s.
+		const (
+			idleTimeout      = 250 * time.Millisecond
+			idleCloseTimeout = 400 * time.Millisecond
+		)
+
+		inbound, _, c := startIdleH2C(t, IdleTimeout(idleTimeout), HTTP2IdleCloseTimeout(idleCloseTimeout))
+		start := time.Now()
+		stopErr := make(chan error, 1)
+		go func() { stopErr <- inbound.Stop() }()
+		assert.Equal(t, uint32(math.MaxInt32), c.nextGoAway(t),
+			"first GOAWAY must reserve the whole stream ID space")
+		ping := c.nextPing(t) // held back
+
+		// Once the idle timeout passed, open stream 3, and only end it, and
+		// acknowledge the PING, once HTTP2IdleCloseTimeout passed too.
+		time.Sleep(time.Until(start.Add(2 * idleTimeout)))
+		c.writeHeaders(t, 3, h2cRequestHeaders("block"))
+		c.writeBody(t, 3, []byte("payload"), false)
+		time.Sleep(time.Until(start.Add(idleTimeout + idleCloseTimeout + 2*idleTimeout)))
+		c.writeBody(t, 3, []byte("-3"), true)
+		c.ackPing(t, ping)
+
+		last, bodies := c.nextGoAwayWithResponses(t, 3)
+		assert.Equal(t, uint32(3), last, "second GOAWAY must carry stream 3")
+		assert.Equal(t, map[uint32]string{3: "payload-3"}, bodies, "stream 3 must be served in full")
+		c.readUntilClosedWithoutRestart(t)
+		awaitStopped(t, stopErr)
+	})
+
+	t.Run("goes idle during Stop", func(t *testing.T) {
+		t.Parallel()
+		// HTTP2IdleCloseTimeout is longer than the PING ACK timeout of the
+		// shutdown, 1s.
+		const (
+			idleTimeout      = 100 * time.Millisecond
+			idleCloseTimeout = 1200 * time.Millisecond
+		)
+
+		inbound, h := startBlockingInbound(t, IdleTimeout(idleTimeout), HTTP2IdleCloseTimeout(idleCloseTimeout),
+			ShutdownTimeout(5*testtime.Second))
+		c := dialManualPingH2C(t, inbound.Addr().String())
+		c.ping(t) // for the server's SETTINGS
+		c.openStream(t, 1, h2cRequestHeaders("block"), []byte("payload-1"))
+		h.awaitEntered(t)
+
+		stopErr := make(chan error, 1)
+		go func() { stopErr <- inbound.Stop() }()
+		assert.Equal(t, uint32(math.MaxInt32), c.nextGoAway(t),
+			"first GOAWAY must reserve the whole stream ID space")
+		ping := c.nextPing(t) // held back
+
+		// Stream 1 completes: the connection goes idle as Stop drains it.
+		h.releaseAll()
+		require.Equal(t, map[uint32]string{1: "payload-1"}, c.responses(t, 1), "stream 1 must complete")
+		idle := time.Now()
+
+		// Once the idle timeout passed, open stream 3 and stall in the middle
+		// of its DATA frame until HTTP2IdleCloseTimeout passed too: only
+		// ShutdownTimeout bounds the wait.
+		time.Sleep(2 * idleTimeout)
+		body := []byte("payload-3")
+		c.writeHeaders(t, 3, h2cRequestHeaders("block"))
+		c.writeRawFramePrefix(t, http2.FrameData, http2.FlagDataEndStream, 3, len(body), body[:4])
+		time.Sleep(time.Until(idle.Add(idleTimeout + idleCloseTimeout + 3*idleTimeout)))
+		_, err := c.conn.Write(body[4:])
+		require.NoError(t, err, "failed to end stream 3")
+		c.ackPing(t, ping)
+
+		last, bodies := c.nextGoAwayWithResponses(t, 3)
+		assert.Equal(t, uint32(3), last, "second GOAWAY must carry stream 3")
+		assert.Equal(t, map[uint32]string{3: "payload-3"}, bodies, "stream 3 must be served in full")
+		c.readUntilClosedWithoutRestart(t)
+		awaitStopped(t, stopErr)
+	})
+}
+
+// TestInboundH2CIdleCloseMetrics lets an h2c connection go idle: the
+// transport of the inbound must count it as it closes it, and as a hard close
+// if the client stalls in the middle of a frame instead of acknowledging the
+// PING.
+func TestInboundH2CIdleCloseMetrics(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name             string
+		idleCloseTimeout time.Duration // the default, 5s, if 0
+		wantHard         int64
+	}{
+		{name: "graceful"},
+		{name: "hard", idleCloseTimeout: 300 * time.Millisecond, wantHard: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			root := metrics.New()
+			tr := NewTransport(Meter(root.Scope()), ServiceName("test-svc"))
+			inbound, h := startBlockingInboundOn(t, tr, IdleTimeout(h2cIdleTimeout), HTTP2IdleCloseTimeout(tt.idleCloseTimeout))
+			h.releaseAll()
+			c := dialManualPingH2C(t, inbound.Addr().String())
+			c.ping(t) // for the server's SETTINGS
+			c.openStream(t, 1, h2cRequestHeaders("block"), []byte("payload-1"))
+			h.awaitEntered(t)
+			require.Equal(t, map[uint32]string{1: "payload-1"}, c.responses(t, 1), "stream 1 must complete")
+
+			assert.Equal(t, uint32(math.MaxInt32), c.nextGoAway(t),
+				"first GOAWAY must reserve the whole stream ID space")
+			ping := c.nextPing(t)
+			if tt.wantHard > 0 {
+				c.writeRawFramePrefix(t, http2.FrameHeaders, http2.FlagHeadersEndHeaders, 3, 32, []byte{0x82})
+			} else {
+				c.ackPing(t, ping)
+			}
+			assert.Equal(t, uint32(1), c.nextGoAway(t), "second GOAWAY must carry the last processed stream")
+			c.readUntilClosed(t)
+
+			tags := metrics.Tags{"component": "yarpc", "service": "test-svc", "transport": "http"}
+			counters := root.Snapshot().Counters
+			assert.Contains(t, counters,
+				metrics.Snapshot{Name: "http2_inbound_idle_closes_total", Value: 1, Tags: tags})
+			assert.Contains(t, counters,
+				metrics.Snapshot{Name: "http2_inbound_idle_hard_closes_total", Value: tt.wantHard, Tags: tags})
+		})
+	}
 }
 
 // TestInboundH2CIdleCloseMidHeadersStall lets an h2c connection go idle, then
