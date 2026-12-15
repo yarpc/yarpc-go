@@ -661,7 +661,16 @@ func (a *Transport) dialH2Conn(ctx context.Context, addr string) (*http2.ClientC
 	if err != nil {
 		return nil, err
 	}
+	// NewClientConn writes the HTTP/2 preface before it returns, and takes no
+	// context. A connection whose first write blocks (a dialer may hand back
+	// one that handshakes on first use) would hold up the pool's shutdown, and
+	// the scaling slot, until it did not. So ctx ending closes the connection,
+	// which ends the write.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	cc, err := a.h2Transport.NewClientConn(conn)
+	if !stop() {
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		conn.Close()
 		return nil, err

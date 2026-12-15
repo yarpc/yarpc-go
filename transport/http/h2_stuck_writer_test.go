@@ -106,6 +106,51 @@ func stuckWriterConn(t *testing.T) (*rawH2Server, *connpool.Pool[*http2.ClientCo
 	return s, pool, w
 }
 
+// NewClientConn writes the connection preface before it returns, and takes no
+// context. A dial whose first write blocks, as a connection does that
+// handshakes on first use against a peer that never answers, must not hold up
+// the pool's shutdown, or the scaling slot it holds, until the write ends on
+// its own.
+func TestPoolStopEndsADialBlockedInTheConnectionPreface(t *testing.T) {
+	s := newRawH2Server(t)
+	var dialed atomic.Pointer[gateConn]
+	tr := NewTransport(DialContext(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		g := &gateConn{Conn: c, closed: make(chan struct{})}
+		g.block.Store(true)
+		dialed.Store(g)
+		return g, nil
+	}))
+	_, pool := newWatchedPoolOn(t, tr, s.addr())
+	t.Cleanup(func() { // runs before the pool's own, which a blocked write would hold up
+		if g := dialed.Load(); g != nil {
+			_ = g.Close()
+		}
+	})
+
+	pool.Warm()
+	require.Eventually(t, func() bool {
+		g := dialed.Load()
+		return g != nil && g.stuck.Load() > 0
+	}, 5*time.Second, time.Millisecond, "the preface write never blocked")
+
+	pool.Stop()
+	waited := make(chan struct{})
+	go func() {
+		pool.Wait()
+		close(waited)
+	}()
+	select {
+	case <-waited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the pool was still stopping 5s after Stop, with a dial blocked in the preface write")
+	}
+	assert.Empty(t, pool.LoadConns(), "the blocked dial added no connection")
+}
+
 // A request that times out while a write on its connection is stuck must give
 // its caller the error at its own deadline, not when the connection is closed:
 // checking the connection's state would wait for the write mutex the stuck
