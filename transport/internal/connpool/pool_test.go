@@ -402,6 +402,30 @@ func TestPool_PickConnFallsBackToLeastLoadedActiveWhenNoneReady(t *testing.T) {
 	assert.Same(t, conns[1], picked)
 }
 
+// The ready flag is kept by a connection's watcher and can be late. When the
+// transport can say whether a connection is ready, PickConn takes its word, so
+// a connection that has stopped being ready does not beat one that is.
+func TestPool_PickConnTakesTheTransportsWordOverTheReadyFlag(t *testing.T) {
+	p, _ := newTestPool(t, baseConfig())
+	require.NoError(t, p.Start(2, false))
+	defer func() { p.Stop(); p.Wait() }()
+
+	conns := p.LoadConns()
+	for range 5 {
+		conns[1].IncStreamCount()
+	}
+	// Both are flagged ready, but the first, which is the less loaded, has
+	// stopped being ready and its watcher has not noticed.
+	p.ConfirmReady = func(c *fakeConn) bool { return c != conns[0].Conn }
+	assert.Same(t, conns[1], p.PickConn())
+
+	p.ConfirmReady = func(*fakeConn) bool { return false }
+	assert.Same(t, conns[0], p.PickConn(), "with none ready, the least loaded active conn is still handed out")
+
+	p.ConfirmReady = nil
+	assert.Same(t, conns[0], p.PickConn(), "without the hook the flag is trusted")
+}
+
 func TestPool_CancelDrivesWatcherToCloseAndDropFromSlice(t *testing.T) {
 	p, _ := newTestPool(t, baseConfig())
 	require.NoError(t, p.Start(2, false))

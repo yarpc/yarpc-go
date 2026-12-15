@@ -517,8 +517,11 @@ func (p *Pool[T]) fill(backoffOnFailure bool) (stalled bool) {
 //
 // Connections that have never been ready are drained first. A connection that
 // was ready and is now recovering is never drained (its transport retires it
-// if recovery fails), and the last ready connection is always kept. All active
-// connections count as capacity in the load check, as in TryScaleUp.
+// if recovery fails). A ready connection is drained only if at least
+// ScaleDownFloor others are ready, and the load check then counts only those: a
+// connection that is not ready cannot take the load, so it does not justify
+// draining one that can. When a never-ready connection is drained, every other
+// active connection counts as capacity, as in TryScaleUp.
 //
 // Lock-free read path: loads an immutable snapshot via atomic.Pointer.Load().
 // The state mutation uses TransitionState so that concurrent reactivation by
@@ -552,6 +555,20 @@ func (p *Pool[T]) MaybeScaleDown() {
 		totalStreams += c.StreamCount()
 	}
 
+	candidates := neverReady
+	// survivors is how many connections take the load once the target drains.
+	survivors := len(active) - 1
+	if len(candidates) == 0 {
+		// Draining a ready connection leaves its load to the ready ones, so at
+		// least floor of them must stay, even if recovering ones hold the pool
+		// above its floor.
+		if len(ready) <= floor {
+			return
+		}
+		candidates = ready
+		survivors = len(ready) - 1
+	}
+
 	// When scaling is on, only drain if the remaining connections can absorb
 	// current load without crossing the hysteresis band (prevents oscillation
 	// near the scale-up boundary). When scaling is off, skip that guard so
@@ -559,20 +576,10 @@ func (p *Pool[T]) MaybeScaleDown() {
 	// connection.
 	scaleDownThreshold := int32(float64(cfg.MaxConcurrentStreams) * (cfg.ScaleUpThreshold - cfg.ScaleDownGap))
 	if cfg.DynamicScalingEnabled {
-		capacityAfterDrain := scaleDownThreshold * int32(len(active)-1)
+		capacityAfterDrain := scaleDownThreshold * int32(survivors)
 		if totalStreams >= capacityAfterDrain {
 			return
 		}
-	}
-
-	candidates := neverReady
-	if len(candidates) == 0 {
-		// Keep the last ready connection even if recovering ones hold the
-		// pool above its floor.
-		if len(ready) < 2 {
-			return
-		}
-		candidates = ready
 	}
 
 	// Scaling on: drain the most-loaded conn so survivors keep burst capacity.
@@ -620,19 +627,22 @@ func (p *Pool[T]) tryDrain(target *Wrapper[T], floor int) bool {
 	defer p.stateMu.Unlock()
 
 	// A watcher may have retired a connection since the target was chosen, so
-	// recheck the floor and that another connection can take over.
+	// recheck the floor and that others can take over.
 	if p.activeConnCount() <= floor {
 		return false
 	}
 	if !target.IsReady() {
 		return !target.EverReady() && target.TransitionState(StateActive, StateDraining)
 	}
+	// A ready connection leaves its load to the others that can serve, and at
+	// least floor of them must remain.
+	others := 0
 	for _, c := range p.LoadConns() {
-		if c != target && c.IsActive() && c.IsReady() && (p.ConfirmReady == nil || p.ConfirmReady(c.Conn)) {
-			return target.TransitionState(StateActive, StateDraining)
+		if c != target && c.IsActive() && p.canServe(c) {
+			others++
 		}
 	}
-	return false
+	return others >= floor && target.TransitionState(StateActive, StateDraining)
 }
 
 // CleanupIdleConns advances draining connections with zero streams to the idle
@@ -861,8 +871,9 @@ func (p *Pool[T]) scaleUpNeed(leastLoaded *Wrapper[T], threshold int32) int {
 }
 
 // ReactivateIdleConn finds a connection to bring back to active, avoiding an
-// unnecessary dial. It prefers idle connections (zero in-flight streams) over
-// draining ones (streams still in flight), and uses CAS so that a concurrent
+// unnecessary dial. It prefers connections that can serve over ones that
+// cannot yet, and within each, idle connections (zero in-flight streams) over
+// draining ones (streams still in flight). It uses CAS so that a concurrent
 // CleanupIdleConns cannot cancel a connection that is being reactivated.
 // Only one ReactivateIdleConn call runs at a time (guarded by the isScaling
 // CAS in TryScaleUp).
@@ -870,29 +881,33 @@ func (p *Pool[T]) scaleUpNeed(leastLoaded *Wrapper[T], threshold int32) int {
 func (p *Pool[T]) ReactivateIdleConn() bool {
 	conns := p.LoadConns()
 
-	// First pass: prefer idle connections (no in-flight streams, cheapest to
-	// reactivate).
-	for _, c := range conns {
-		// Only reactivate if the connection context is still live; a cancelled
-		// context means CleanupIdleConns has already scheduled it for closure.
-		if c.GetState() == StateIdle && c.ctx.Err() == nil {
-			if c.TransitionState(StateIdle, StateActive) {
-				atomic.StoreInt64(&c.lastIdleAtNano, 0)
-				p.connReactivated()
-				return true
+	// A spare that cannot serve (still connecting, or recovering) is taken only
+	// when no spare can, so it does not stand in for a ready one.
+	for _, ready := range []bool{true, false} {
+		// First pass: prefer idle connections (no in-flight streams, cheapest to
+		// reactivate).
+		for _, c := range conns {
+			// Only reactivate if the connection context is still live; a cancelled
+			// context means CleanupIdleConns has already scheduled it for closure.
+			if c.GetState() == StateIdle && c.ctx.Err() == nil && p.canServe(c) == ready {
+				if c.TransitionState(StateIdle, StateActive) {
+					atomic.StoreInt64(&c.lastIdleAtNano, 0)
+					p.connReactivated()
+					return true
+				}
 			}
 		}
-	}
 
-	// Second pass: reactivate a draining connection if no idle one is available.
-	// A draining connection still has in-flight streams but can accept new ones
-	// once reactivated, preventing accumulation of stuck draining connections
-	// under sustained load.
-	for _, c := range conns {
-		if c.GetState() == StateDraining && c.ctx != nil && c.ctx.Err() == nil {
-			if c.TransitionState(StateDraining, StateActive) {
-				p.connReactivated()
-				return true
+		// Second pass: reactivate a draining connection if no idle one is
+		// available. A draining connection still has in-flight streams but can
+		// accept new ones once reactivated, preventing accumulation of stuck
+		// draining connections under sustained load.
+		for _, c := range conns {
+			if c.GetState() == StateDraining && c.ctx != nil && c.ctx.Err() == nil && p.canServe(c) == ready {
+				if c.TransitionState(StateDraining, StateActive) {
+					p.connReactivated()
+					return true
+				}
 			}
 		}
 	}

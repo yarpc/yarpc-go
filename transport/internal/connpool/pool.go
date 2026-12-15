@@ -108,9 +108,10 @@ type Pool[T Conn] struct {
 
 	// ConfirmReady, if set, re-checks with the transport that a connection
 	// flagged ready still is, since the flag is updated asynchronously by the
-	// connection's watcher. Scale-down uses it before draining a connection in
-	// favor of another. It runs under stateMu and must not block. If nil, the
-	// flag is trusted.
+	// connection's watcher. PickConn and ReactivateIdleConn use it to choose a
+	// ready connection, and scale-down before draining a connection in favor of
+	// others. It may run under stateMu, and on every call, so it must not
+	// block. If nil, the flag is trusted.
 	ConfirmReady func(conn T) bool
 
 	// StreamState, if set, reports a connection's open streams and the
@@ -382,6 +383,10 @@ func (p *Pool[T]) ConnDone() { p.connWg.Done() }
 // If none is ready it still returns an active one, so callers can use a
 // connection that is still connecting. Returns nil only when the pool has no
 // active connection.
+//
+// A connection counts as ready only if the transport still says so when it can
+// (see ConfirmReady): the ready flag is kept by the connection's watcher and
+// can be late in noticing that it has stopped being ready.
 func (p *Pool[T]) PickConn() *Wrapper[T] {
 	conns := p.LoadConns()
 	var ready, fallback *Wrapper[T]
@@ -392,7 +397,7 @@ func (p *Pool[T]) PickConn() *Wrapper[T] {
 		if fallback == nil || c.StreamCount() < fallback.StreamCount() {
 			fallback = c
 		}
-		if !c.IsReady() {
+		if !p.canServe(c) {
 			continue
 		}
 		if ready == nil || c.StreamCount() < ready.StreamCount() {
@@ -403,6 +408,12 @@ func (p *Pool[T]) PickConn() *Wrapper[T] {
 		return ready
 	}
 	return fallback
+}
+
+// canServe reports whether c is flagged ready and, if the transport can say,
+// still is.
+func (p *Pool[T]) canServe(c *Wrapper[T]) bool {
+	return c.IsReady() && (p.ConfirmReady == nil || p.ConfirmReady(c.Conn))
 }
 
 // AcquireConn is PickConn, but when the pool has no active connection it

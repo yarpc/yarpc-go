@@ -112,6 +112,119 @@ func TestScaler_MaybeScaleDownDoesNotDrainTheOnlyConnectionThatCanServe(t *testi
 	require.True(t, p.tryDrain(conns[1], 1), "the one that cannot serve is drained for the one that can")
 }
 
+// Draining a ready connection leaves its load to the ready ones, so it needs at
+// least the floor of them. A connection that is flagged ready but is not does
+// not count.
+func TestScaler_TryDrainNeedsAFloorOfReadyConnectionsToRemain(t *testing.T) {
+	cfg := baseConfig()
+	cfg.MinConnections = 2
+	p, _ := newTestPool(t, cfg)
+	require.NoError(t, p.Start(3, false))
+	defer func() { p.Stop(); p.Wait() }()
+	conns := p.LoadConns()
+	require.Len(t, conns, 3)
+
+	conns[2].SetReady(false) // recovering
+	require.False(t, p.tryDrain(conns[0], 2), "one other conn is ready, and the floor is two")
+	require.Equal(t, StateActive, conns[0].GetState())
+
+	conns[2].SetReady(true)
+	p.ConfirmReady = func(c *fakeConn) bool { return c != conns[2].Conn }
+	require.False(t, p.tryDrain(conns[0], 2), "flagged ready, but the transport says it is not")
+	require.Equal(t, StateActive, conns[0].GetState())
+
+	p.ConfirmReady = nil
+	require.True(t, p.tryDrain(conns[0], 2), "two others are ready")
+	require.Equal(t, StateDraining, conns[0].GetState())
+}
+
+// A spare that cannot serve yet (or any more) is reactivated only when no spare
+// can, so that it does not stand in for a ready one.
+func TestScaler_ReactivateIdleConnPrefersASpareThatCanServe(t *testing.T) {
+	tests := []struct {
+		desc   string
+		spares []*Wrapper[*fakeConn]
+		want   int // the spare that is reactivated
+	}{
+		{
+			desc: "a ready draining spare before an idle one that is not ready",
+			spares: []*Wrapper[*fakeConn]{
+				notReady(makeWrapper(StateIdle, 0)),
+				makeWrapper(StateDraining, 5),
+			},
+			want: 1,
+		},
+		{
+			desc: "a ready draining spare before an idle one that has left Ready",
+			spares: []*Wrapper[*fakeConn]{
+				leftReady(makeWrapper(StateIdle, 0)),
+				makeWrapper(StateDraining, 5),
+			},
+			want: 1,
+		},
+		{
+			desc: "ready spares go idle first",
+			spares: []*Wrapper[*fakeConn]{
+				makeWrapper(StateDraining, 5),
+				notReady(makeWrapper(StateIdle, 0)),
+				makeWrapper(StateIdle, 0),
+			},
+			want: 2,
+		},
+		{
+			desc: "a ready draining spare before a draining one that is not ready",
+			spares: []*Wrapper[*fakeConn]{
+				notReady(makeWrapper(StateDraining, 1)),
+				makeWrapper(StateDraining, 9),
+			},
+			want: 1,
+		},
+		{
+			desc: "with no spare that can serve, an idle one is taken before a draining one",
+			spares: []*Wrapper[*fakeConn]{
+				notReady(makeWrapper(StateDraining, 1)),
+				notReady(makeWrapper(StateIdle, 0)),
+			},
+			want: 1,
+		},
+		{
+			desc: "with no spare that can serve, a draining one is still taken",
+			spares: []*Wrapper[*fakeConn]{
+				notReady(makeWrapper(StateDraining, 1)),
+			},
+			want: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.desc, func(t *testing.T) {
+			p := newBarePool(t, baseConfig(), nil, tt.spares...)
+
+			require.True(t, p.hasConnToReactivate())
+			require.True(t, p.ReactivateIdleConn())
+
+			for i, w := range tt.spares {
+				if i == tt.want {
+					assert.Equal(t, StateActive, w.GetState(), "spare[%d] is reactivated", i)
+				} else {
+					assert.NotEqual(t, StateActive, w.GetState(), "spare[%d] is left alone", i)
+				}
+			}
+		})
+	}
+
+	t.Run("the transport's word is taken over the ready flag", func(t *testing.T) {
+		idle, draining := makeWrapper(StateIdle, 0), makeWrapper(StateDraining, 5)
+		p := newBarePool(t, baseConfig(), nil, idle, draining)
+		// The idle spare is flagged ready, but its transport says it is not.
+		p.ConfirmReady = func(c *fakeConn) bool { return c != idle.Conn }
+
+		require.True(t, p.ReactivateIdleConn())
+
+		assert.Equal(t, StateActive, draining.GetState())
+		assert.Equal(t, StateIdle, idle.GetState())
+	})
+}
+
 func TestScaler_SurplusRetirementRechecksAfterDrain(t *testing.T) {
 	p, _ := newTestPool(t, baseConfig())
 	require.NoError(t, p.Start(2, false))
@@ -1363,8 +1476,8 @@ func TestScaler_MaybeScaleDownPerConnBranches(t *testing.T) {
 			wantStates: []State{StateActive, StateActive, StateDraining},
 		},
 		{
-			// capacityAfterDrain = 160, and 170 streams need the recovering conn.
-			desc: "a recovering conn still counts as capacity, so load that needs it blocks the drain",
+			// One ready conn would be left to take 170 streams, and takes 80.
+			desc: "a recovering conn is not capacity for draining a ready one, so heavy load blocks the drain",
 			conns: []*Wrapper[*fakeConn]{
 				makeWrapper(StateActive, 85),
 				makeWrapper(StateActive, 85),
@@ -1372,6 +1485,61 @@ func TestScaler_MaybeScaleDownPerConnBranches(t *testing.T) {
 			},
 			cfg:        scaleDownCfg(),
 			wantStates: []State{StateActive, StateActive, StateActive},
+		},
+		{
+			// 90 streams would fit the 160 of a ready conn and a recovering one,
+			// but not the 80 of the ready conn alone.
+			desc: "load that a ready survivor cannot take alone blocks the drain while another conn recovers",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 60),
+				makeWrapper(StateActive, 30),
+				leftReady(makeWrapper(StateActive, 0)),
+			},
+			cfg:        scaleDownCfg(),
+			wantStates: []State{StateActive, StateActive, StateActive},
+		},
+		{
+			desc: "light load lets a ready extra drain while another conn recovers",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 40),
+				makeWrapper(StateActive, 20),
+				leftReady(makeWrapper(StateActive, 0)),
+			},
+			cfg:        scaleDownCfg(),
+			wantStates: []State{StateDraining, StateActive, StateActive},
+		},
+		{
+			// Two ready conns are the floor, and the recovering one is no
+			// replacement for either.
+			desc: "a recovering conn does not let a ready conn drain below a floor of ready conns",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 70),
+				makeWrapper(StateActive, 20),
+				leftReady(makeWrapper(StateActive, 0)),
+			},
+			cfg:        minTwo,
+			wantStates: []State{StateActive, StateActive, StateActive},
+		},
+		{
+			desc: "ready conns above the floor drain the most loaded",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 30),
+				makeWrapper(StateActive, 20),
+				makeWrapper(StateActive, 10),
+			},
+			cfg:        minTwo,
+			wantStates: []State{StateDraining, StateActive, StateActive},
+		},
+		{
+			desc: "ready conns above the floor still drain while another conn recovers",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 30),
+				leftReady(makeWrapper(StateActive, 0)),
+				makeWrapper(StateActive, 20),
+				makeWrapper(StateActive, 10),
+			},
+			cfg:        minTwo,
+			wantStates: []State{StateDraining, StateActive, StateActive, StateActive},
 		},
 	}
 
