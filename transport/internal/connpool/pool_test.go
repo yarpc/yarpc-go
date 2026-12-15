@@ -426,6 +426,41 @@ func TestPool_PickConnTakesTheTransportsWordOverTheReadyFlag(t *testing.T) {
 	assert.Same(t, conns[0], p.PickConn(), "without the hook the flag is trusted")
 }
 
+// PickConn runs for every request, and ConfirmReady may take a lock, so PickConn
+// asks the transport about the connection it is going to return, not about all
+// of them. One that the transport does not confirm is passed over for the next
+// least loaded.
+func TestPool_PickConnAsksTheTransportAboutTheConnectionItReturnsOnly(t *testing.T) {
+	conns := []*Wrapper[*fakeConn]{
+		makeWrapper(StateActive, 1),
+		makeWrapper(StateActive, 2),
+		makeWrapper(StateActive, 3),
+		makeWrapper(StateActive, 4),
+	}
+	p := newBarePool(t, baseConfig(), nil, conns...)
+	var asked []*fakeConn
+	ask := func(confirmed func(*fakeConn) bool) func(*fakeConn) bool {
+		asked = nil
+		return func(c *fakeConn) bool {
+			asked = append(asked, c)
+			return confirmed(c)
+		}
+	}
+
+	p.ConfirmReady = ask(func(*fakeConn) bool { return true })
+	assert.Same(t, conns[0], p.PickConn())
+	assert.Equal(t, []*fakeConn{conns[0].Conn}, asked, "the least loaded confirms, so it is the only one asked")
+
+	p.ConfirmReady = ask(func(c *fakeConn) bool { return c != conns[0].Conn && c != conns[1].Conn })
+	assert.Same(t, conns[2], p.PickConn())
+	assert.Equal(t, []*fakeConn{conns[0].Conn, conns[1].Conn, conns[2].Conn}, asked,
+		"the two that do not confirm are asked about in order of load, and nothing after the one taken")
+
+	p.ConfirmReady = ask(func(*fakeConn) bool { return false })
+	assert.Same(t, conns[0], p.PickConn(), "with none confirmed, the least loaded active conn is handed out")
+	assert.Len(t, asked, 4, "each is asked about once")
+}
+
 func TestPool_CancelDrivesWatcherToCloseAndDropFromSlice(t *testing.T) {
 	p, _ := newTestPool(t, baseConfig())
 	require.NoError(t, p.Start(2, false))

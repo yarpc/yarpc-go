@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -108,10 +109,11 @@ type Pool[T Conn] struct {
 
 	// ConfirmReady, if set, re-checks with the transport that a connection
 	// flagged ready still is, since the flag is updated asynchronously by the
-	// connection's watcher. PickConn and ReactivateIdleConn use it to choose a
-	// ready connection, and scale-down before draining a connection in favor of
-	// others. It may run under stateMu, and on every call, so it must not
-	// block. If nil, the flag is trusted.
+	// connection's watcher. PickConn uses it on the connection it is about to
+	// return, ReactivateIdleConn on the spares it considers, and scale-down on
+	// the others before it drains a connection. It may run under stateMu, and
+	// for every request, so it must be cheap and must not block. If nil, the
+	// flag is trusted.
 	ConfirmReady func(conn T) bool
 
 	// StreamState, if set, reports a connection's open streams and the
@@ -386,28 +388,36 @@ func (p *Pool[T]) ConnDone() { p.connWg.Done() }
 //
 // A connection counts as ready only if the transport still says so when it can
 // (see ConfirmReady): the ready flag is kept by the connection's watcher and
-// can be late in noticing that it has stopped being ready.
+// can be late in noticing that it has stopped being ready. Only the connection
+// that would be returned is asked about, as ConfirmReady may take a lock; one
+// that the transport does not confirm is passed over for the next least loaded.
 func (p *Pool[T]) PickConn() *Wrapper[T] {
 	conns := p.LoadConns()
-	var ready, fallback *Wrapper[T]
-	for _, c := range conns {
-		if !c.IsActive() {
-			continue
+	var passedOver []*Wrapper[T]
+	for {
+		var ready, fallback *Wrapper[T]
+		for _, c := range conns {
+			if !c.IsActive() {
+				continue
+			}
+			if fallback == nil || c.StreamCount() < fallback.StreamCount() {
+				fallback = c
+			}
+			if !c.IsReady() || slices.Contains(passedOver, c) {
+				continue
+			}
+			if ready == nil || c.StreamCount() < ready.StreamCount() {
+				ready = c
+			}
 		}
-		if fallback == nil || c.StreamCount() < fallback.StreamCount() {
-			fallback = c
+		if ready == nil {
+			return fallback
 		}
-		if !p.canServe(c) {
-			continue
+		if p.ConfirmReady == nil || p.ConfirmReady(ready.Conn) {
+			return ready
 		}
-		if ready == nil || c.StreamCount() < ready.StreamCount() {
-			ready = c
-		}
+		passedOver = append(passedOver, ready)
 	}
-	if ready != nil {
-		return ready
-	}
-	return fallback
 }
 
 // canServe reports whether c is flagged ready and, if the transport can say,
