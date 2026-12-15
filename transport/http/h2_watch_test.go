@@ -266,6 +266,31 @@ func TestWatchH2ConnGoAwayRetiresGracefully(t *testing.T) {
 	waitStopped(t, w)
 }
 
+// A peer that sends GOAWAY on each connection soon after it is ready, before
+// any call is made, is not redialed as fast as it drops connections, which
+// would be about every 20 ms here. The first replacement is dialed at once, as
+// after a peer restarts; the ones after it back off, as after failed dials.
+func TestWatchH2ConnGoAwayAfterReadyBacksOffTheRedials(t *testing.T) {
+	h2Timings(t, time.Hour, time.Hour)
+	s := newRawH2Server(t)
+	s.goAwayAfter = 20 * time.Millisecond
+	_, pool := newWatchedPool(t, s.addr())
+	pool.Warm()
+
+	err := awaitBackoffError(t, pool)
+
+	assert.ErrorContains(t, err, "dialing again in")
+	assert.ErrorContains(t, err, "after it was dialed, having carried no call")
+	assert.ErrorContains(t, err, errH2ConnClosed.Error())
+	assert.GreaterOrEqual(t, s.accepted.Load(), int32(2), "the first connection was replaced at once")
+	assert.LessOrEqual(t, s.accepted.Load(), int32(3))
+	// Without the backoff the peer is dialed about 70 times in the time. With it,
+	// the fifth connection comes about 1.2 s after the first at the soonest, and
+	// the sixth about 2.5 s.
+	assert.Never(t, func() bool { return s.accepted.Load() > 5 }, 1500*time.Millisecond, 10*time.Millisecond,
+		"the peer is redialed at a falling rate")
+}
+
 // A connection that has closed has nothing left to wait for, so it is released
 // even though a caller still holds a response body open: one that never closes
 // its bodies would otherwise keep every such connection, and its watcher, in the

@@ -58,6 +58,11 @@ type rawH2Server struct {
 	// concurrent streams the server allows a client.
 	maxStreams uint32
 
+	// goAwayAfter, when set before the first connection, makes the server send
+	// GOAWAY on each connection that long after it answers the connection's
+	// first ping, which is when the client takes the connection to be ready.
+	goAwayAfter time.Duration
+
 	// holdNew is whether connections accepted from now on hold the pings they
 	// receive instead of answering them.
 	holdNew atomic.Bool
@@ -132,6 +137,7 @@ func (s *rawH2Server) handle(c *rawH2Conn) {
 	if err := c.write(func(fr *http2.Framer) error { return fr.WriteSettings(settings...) }); err != nil {
 		return
 	}
+	goAwayScheduled := false
 	for {
 		frame, err := c.fr.ReadFrame()
 		if err != nil {
@@ -146,6 +152,10 @@ func (s *rawH2Server) handle(c *rawH2Conn) {
 			if !f.IsAck() {
 				s.pings.Add(1)
 				c.ping(f.Data)
+				if s.goAwayAfter > 0 && !goAwayScheduled {
+					goAwayScheduled = true
+					time.AfterFunc(s.goAwayAfter, func() { _ = c.goAway(0) })
+				}
 			}
 		case *http2.HeadersFrame:
 			if f.StreamEnded() {

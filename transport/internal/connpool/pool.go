@@ -517,6 +517,11 @@ func (p *Pool[T]) MarkFailed(w *Wrapper[T], reason error) {
 // dial backoff. reason is logged. Retiring connections do not count toward
 // MaxConnections, so the replacement need not wait for w to drain.
 //
+// A connection that was ready and is retired within minStableConnAge of being
+// dialed, having carried no call, is a young death. The first replacement of a
+// run of them is dialed at once; later ones back off, as after failed dials,
+// until a connection that was ready carries a call or lives minStableConnAge.
+//
 // It reports whether this call retired w.
 func (p *Pool[T]) Retire(w *Wrapper[T], reason error) bool {
 	return p.RetireIf(w, reason, nil)
@@ -538,11 +543,34 @@ func (p *Pool[T]) RetireIf(w *Wrapper[T], reason error, allowed func() bool) boo
 			zap.Bool("was_ready", w.everReady.Load()),
 			zap.Int32("in_flight", w.StreamCount()),
 			zap.Error(reason))
+		p.paceReplacement(w, reason)
 	}
 	p.RefreshMetrics()
 	p.Replenish()
 	p.notify()
 	return true
+}
+
+// paceReplacement tells the dial backoff how w, which has just been retired,
+// ended, so that a peer that drops connections soon after they become ready is
+// not redialed as fast as it drops them. A connection that carried a call, or
+// was dialed minStableConnAge ago, ends any run of such deaths. A connection
+// that was never ready says nothing: MarkFailed backs off for it.
+func (p *Pool[T]) paceReplacement(w *Wrapper[T], reason error) {
+	if !w.EverReady() {
+		return
+	}
+	age := time.Since(w.createdAt)
+	if w.Used() || age >= minStableConnAge {
+		p.backoff.settled()
+		return
+	}
+	cause := "unknown"
+	if reason != nil {
+		cause = reason.Error()
+	}
+	p.backoff.youngDeath(time.Now(), fmt.Errorf("a ready connection was retired %s after it was dialed, having carried no call: %s",
+		age.Round(time.Millisecond), cause))
 }
 
 // waiter returns the channel that the next notify closes.

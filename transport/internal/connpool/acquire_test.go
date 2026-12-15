@@ -1255,6 +1255,7 @@ func TestPool_WarmedConnectionNotReadyYetStillServesCalls(t *testing.T) {
 }
 
 func TestPool_AcquireStreamRacingRetire(t *testing.T) {
+	withMinStableConnAge(t, 0) // the connections are retired at once, as fast as they come
 	dial, _ := dialCounter()
 	p := startedPool(t, baseConfig(), dial)
 	_, err := p.AddConn()

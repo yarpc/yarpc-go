@@ -486,3 +486,182 @@ func TestPool_RetiringConnectionIsRemovedWhenItsLastStreamEnds(t *testing.T) {
 	awaitRemoved(t, a)
 	assert.Equal(t, []*Wrapper[*fakeConn]{b}, p.LoadConns())
 }
+
+// --- Retire: connections that are retired soon after they are ready ---
+
+// retireAndAwait retires w and waits until it has left the pool.
+func retireAndAwait(t *testing.T, p *Pool[*fakeConn], w *Wrapper[*fakeConn], reason string) {
+	t.Helper()
+	require.True(t, p.Retire(w, errors.New(reason)))
+	awaitRemoved(t, w)
+}
+
+// soleConn returns the pool's only connection, once it has an active one.
+func soleConn(t *testing.T, p *Pool[*fakeConn]) *Wrapper[*fakeConn] {
+	t.Helper()
+	var w *Wrapper[*fakeConn]
+	require.Eventually(t, func() bool {
+		conns := p.LoadConns()
+		if len(conns) != 1 || !conns[0].IsActive() {
+			return false
+		}
+		w = conns[0]
+		return true
+	}, 5*time.Second, time.Millisecond, "the pool has one active connection")
+	return w
+}
+
+// A peer that accepts connections and drops them as soon as they are ready would
+// be redialed as fast as it drops them. The first such connection is replaced
+// at once, as after a peer restarts. The replacement of the next backs off, as
+// after a failed dial, and callers are told why.
+func TestPool_RetireBacksOffFromTheSecondConnectionThatDiesYoung(t *testing.T) {
+	withDialBackoff(t, time.Hour, time.Hour) // once begun, the backoff outlasts the test
+	dial, n := dialCounter()
+	p := startedPool(t, baseConfig(), dial)
+	first, err := p.AddConn() // no ReadyNow: it starts ready
+	require.NoError(t, err)
+
+	retireAndAwait(t, p, first, "peer sent GOAWAY")
+	second := soleConn(t, p)
+	assert.EqualValues(t, 2, n.Load(), "the first is replaced at once")
+	assert.False(t, backoffRuns(p))
+
+	retireAndAwait(t, p, second, "peer sent GOAWAY again")
+
+	assert.Never(t, func() bool { return n.Load() > 2 }, 200*time.Millisecond, 5*time.Millisecond,
+		"the second is not replaced while the pool backs off")
+	assert.True(t, backoffRuns(p))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = p.AcquireConn(ctx)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "dialing again in")
+	assert.ErrorContains(t, err, "peer sent GOAWAY again")
+	assert.ErrorContains(t, err, "was retired")
+	assert.ErrorContains(t, err, "after it was dialed, having carried no call")
+	assert.EqualValues(t, 2, n.Load(), "no dial for the caller either")
+}
+
+func TestPool_RetireReplacementsResumeWhenTheBackoffOfYoungDeathsEnds(t *testing.T) {
+	withDialBackoff(t, 50*time.Millisecond, 50*time.Millisecond)
+	dial, n := dialCounter()
+	p := startedPool(t, baseConfig(), dial)
+	first, err := p.AddConn()
+	require.NoError(t, err)
+	retireAndAwait(t, p, first, "peer sent GOAWAY")
+	second := soleConn(t, p)
+	start := time.Now()
+
+	retireAndAwait(t, p, second, "peer sent GOAWAY")
+
+	require.Eventually(t, func() bool { return n.Load() == 3 }, 5*time.Second, time.Millisecond,
+		"the pool dials again when the backoff ends, with no caller to ask it to")
+	assert.GreaterOrEqual(t, time.Since(start), time.Duration(float64(50*time.Millisecond)*0.8))
+	soleConn(t, p)
+}
+
+// A connection that carried a call shows that the peer serves, so a peer that
+// closes connections after a call or two is not backed off from.
+func TestPool_RetireOfAConnectionThatCarriedACallDoesNotBackOff(t *testing.T) {
+	withDialBackoff(t, time.Hour, time.Hour)
+	dial, n := dialCounter()
+	p := startedPool(t, baseConfig(), dial)
+	w, err := p.AddConn()
+	require.NoError(t, err)
+
+	for range 4 {
+		w.IncStreamCount()
+		w.DecStreamCount()
+		retireAndAwait(t, p, w, "peer sent GOAWAY")
+		w = soleConn(t, p)
+	}
+
+	assert.EqualValues(t, 5, n.Load(), "every one is replaced at once")
+	assert.False(t, backoffRuns(p))
+}
+
+func TestPool_RetireOfAConnectionThatLivedLongEnoughDoesNotBackOff(t *testing.T) {
+	withDialBackoff(t, time.Hour, time.Hour)
+	withMinStableConnAge(t, 10*time.Millisecond)
+	dial, n := dialCounter()
+	p := startedPool(t, baseConfig(), dial)
+	w, err := p.AddConn()
+	require.NoError(t, err)
+
+	for range 4 {
+		time.Sleep(15 * time.Millisecond)
+		retireAndAwait(t, p, w, "peer closed the connection")
+		w = soleConn(t, p)
+	}
+
+	assert.EqualValues(t, 5, n.Load())
+	assert.False(t, backoffRuns(p))
+}
+
+// A connection that never became ready is not a young death: MarkFailed backs
+// off for it, and does so by itself.
+func TestPool_RetireOfAConnectionThatNeverWasReadyIsNotAYoungDeath(t *testing.T) {
+	withDialBackoff(t, time.Hour, time.Hour)
+	dial, n := dialCounter()
+	p := startedPool(t, baseConfig(), dial)
+	p.ReadyNow = func(*fakeConn) bool { return false }
+	w, err := p.AddConn()
+	require.NoError(t, err)
+
+	for range 4 {
+		retireAndAwait(t, p, w, "peer closed the connection")
+		w = soleConn(t, p)
+	}
+
+	assert.EqualValues(t, 5, n.Load())
+	assert.False(t, backoffRuns(p))
+	assert.Zero(t, p.backoff.youngDeaths)
+}
+
+// Each connection of a run is ready for a moment. That does not end the
+// backoff, as it ends the backoff of failed dials.
+func TestPool_ReadyAgainDoesNotEndTheBackoffOfYoungDeaths(t *testing.T) {
+	withDialBackoff(t, time.Hour, time.Hour)
+	dial, _ := dialCounter()
+	p := startedPool(t, baseConfig(), dial)
+	w, err := p.AddConn()
+	require.NoError(t, err)
+	retireAndAwait(t, p, w, "peer sent GOAWAY")
+	w = soleConn(t, p)
+	retireAndAwait(t, p, w, "peer sent GOAWAY")
+	require.True(t, backoffRuns(p))
+
+	p.ReadyNow = func(*fakeConn) bool { return false }
+	fresh, err := p.AddConn()
+	require.NoError(t, err)
+	p.MarkReady(fresh)
+
+	assert.True(t, fresh.IsReady())
+	assert.True(t, backoffRuns(p))
+}
+
+// Another connection that retires after it has proved itself ends the run, and
+// the replacement that was waiting is dialed.
+func TestPool_ARetirementOfAStableConnectionEndsTheBackoffOfYoungDeaths(t *testing.T) {
+	withDialBackoff(t, time.Hour, time.Hour)
+	dial, n := dialCounter()
+	p := startedPool(t, baseConfig(), dial)
+	stable, err := p.AddConn()
+	require.NoError(t, err)
+	stable.IncStreamCount() // it carried a call
+	for range 2 {           // the pool has the stable one, so these are not replaced
+		w, err := p.AddConn()
+		require.NoError(t, err)
+		retireAndAwait(t, p, w, "peer sent GOAWAY")
+	}
+	require.True(t, backoffRuns(p))
+	require.EqualValues(t, 3, n.Load())
+
+	require.True(t, p.Retire(stable, errors.New("peer sent GOAWAY")))
+
+	require.Eventually(t, func() bool { return n.Load() == 4 }, 5*time.Second, time.Millisecond,
+		"the pool is empty, and dials at once")
+	assert.False(t, backoffRuns(p))
+	stable.DecStreamCount()
+}
