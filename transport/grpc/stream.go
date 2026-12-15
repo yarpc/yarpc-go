@@ -25,6 +25,7 @@ import (
 	"context"
 	"io"
 	"io/ioutil"
+	"sync"
 
 	"github.com/gogo/status"
 	"github.com/opentracing/opentracing-go"
@@ -128,6 +129,19 @@ type clientStream struct {
 	span    opentracing.Span
 	closed  atomic.Bool
 	release func(error)
+
+	// closeSent is set once the caller has half-closed the stream, and
+	// aheadStarted once the stream has read ahead, which it does once, see
+	// readAhead.
+	closeSent    atomic.Bool
+	aheadStarted atomic.Bool
+	mu           sync.Mutex
+	ahead        chan recvResult // the read ahead in flight, if any
+}
+
+type recvResult struct {
+	msg []byte
+	err error
 }
 
 func newClientStream(ctx context.Context, req *transport.StreamRequest, stream grpc.ClientStream, span opentracing.Span, release func(error)) *clientStream {
@@ -176,15 +190,62 @@ func (cs *clientStream) SendMessage(_ context.Context, m *transport.StreamMessag
 
 func (cs *clientStream) ReceiveMessage(context.Context) (*transport.StreamMessage, error) {
 	// TODO use buffers for performance reasons.
-	var msg []byte
-	if err := cs.stream.RecvMsg(&msg); err != nil {
-		return nil, toYARPCStreamError(cs.closeWithErr(err))
+	r := cs.recv()
+	if r.err != nil {
+		return nil, toYARPCStreamError(cs.closeWithErr(r.err))
 	}
-	return &transport.StreamMessage{Body: newBytesBody(msg)}, nil
+	if cs.closeSent.Load() && !cs.aheadStarted.Swap(true) {
+		cs.readAhead()
+	}
+	return &transport.StreamMessage{Body: newBytesBody(r.msg)}, nil
+}
+
+// recv returns the result of the read ahead if there is one, and reads from the
+// stream otherwise.
+func (cs *clientStream) recv() (r recvResult) {
+	cs.mu.Lock()
+	ahead := cs.ahead
+	cs.ahead = nil
+	cs.mu.Unlock()
+	if ahead != nil {
+		return <-ahead
+	}
+	r.err = cs.stream.RecvMsg(&r.msg)
+	return r
+}
+
+// readAhead reads the next message in the background, for the next
+// ReceiveMessage to return. It does so once, after the first message that
+// ReceiveMessage returns once the stream is half-closed.
+//
+// The stream's slot on its connection is given back when grpc-go finishes the
+// RPC (see Outbound.stream). Unless its context ends, grpc-go does that only
+// when a read returns an error, which is io.EOF once the server has ended the
+// call. A caller that has half-closed the stream and reads only one response,
+// as the generated client of a client-streaming call does, never reads on to
+// it, and would hold the slot until its context ends. A caller that reads more
+// finds the end of the stream itself, and would pay for a read ahead of each of
+// its messages with a goroutine and a hand-off to it.
+//
+// At most one read is in flight, as grpc-go requires: the read ahead is started
+// only after the previous read has returned, and the next ReceiveMessage waits
+// for it. None is started after an error, which ends the stream: later calls
+// to ReceiveMessage read from the stream themselves, and get the error again.
+func (cs *clientStream) readAhead() {
+	ahead := make(chan recvResult, 1)
+	cs.mu.Lock()
+	cs.ahead = ahead
+	cs.mu.Unlock()
+	go func() {
+		var r recvResult
+		r.err = cs.stream.RecvMsg(&r.msg)
+		ahead <- r
+	}()
 }
 
 func (cs *clientStream) Close(context.Context) error {
 	_ = cs.closeWithErr(nil)
+	cs.closeSent.Store(true)
 	return cs.stream.CloseSend()
 }
 

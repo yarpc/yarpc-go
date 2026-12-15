@@ -386,8 +386,12 @@ func TestDrainingConnectionKeepsItsStreamOpen(t *testing.T) {
 	streaming := doHold(t, p, hs)
 	pool := p.loadH2Pool()
 	busy := pool.LoadConns()[0]
-	_, err := pool.AddConn() // a second, idle connection
+	idle, err := pool.AddConn() // a second, idle connection
 	require.NoError(t, err)
+	// A connection that has not answered a ping yet would be the one drained,
+	// ahead of any that is serving. Both serve before the pass.
+	require.Eventually(t, func() bool { return busy.IsReady() && idle.IsReady() },
+		eventuallyWait, eventuallyTick, "both connections must be ready")
 
 	// One stream fits easily on one connection, so a pass drains a connection:
 	// the most loaded one, which is the busy connection.

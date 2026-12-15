@@ -321,7 +321,7 @@ func TestH2ConnSenderDo(t *testing.T) {
 		assert.NoError(t, w.Context().Err(), "a request-level failure must not cancel the connection")
 	})
 
-	t.Run("a failure on a broken connection evicts it", func(t *testing.T) {
+	t.Run("a failure on a broken connection retires it", func(t *testing.T) {
 		w, err := pool.AddConn()
 		require.NoError(t, err)
 		defer w.Cancel()
@@ -336,12 +336,12 @@ func TestH2ConnSenderDo(t *testing.T) {
 		_, err = sender.Do(req)
 		require.Error(t, err)
 		assert.EqualValues(t, 0, w.StreamCount())
-		assert.Equal(t, connpool.StateDraining, w.GetState(),
-			"a failure on a closed connection should transition it to draining")
+		assert.Equal(t, connpool.StateRetiring, w.GetState(),
+			"a failure on a closed connection should retire it")
 		select {
 		case <-w.Context().Done():
 		default:
-			t.Fatal("a failure on a closed connection should cancel the wrapper's context")
+			t.Fatal("a retired connection with no stream left on it should cancel the wrapper's context")
 		}
 	})
 }
@@ -541,7 +541,7 @@ func TestH2ConnSenderInFlightRequestSurvivesAnotherRequestFailing(t *testing.T) 
 
 // TestH2ConnSenderBrokenConnectionFailsInFlightRequests is the counterpart:
 // when the connection itself breaks, requests in flight on it fail, and the
-// connection is evicted so no new request is sent on it.
+// connection is retired so no new request is sent on it.
 func TestH2ConnSenderBrokenConnectionFailsInFlightRequests(t *testing.T) {
 	server := newH2InFlightServer(t)
 	tr := NewTransport()
@@ -566,8 +566,43 @@ func TestH2ConnSenderBrokenConnectionFailsInFlightRequests(t *testing.T) {
 	_, err = sender.Do(other)
 	require.Error(t, err)
 
-	assert.Equal(t, connpool.StateDraining, w.GetState())
+	assert.Equal(t, connpool.StateRetiring, w.GetState())
 	assert.Error(t, w.Context().Err(), "the broken connection must be scheduled for removal")
+}
+
+// A connection that x/net reports as not usable is retired even when it is
+// neither closed nor closing, as one that has used up its stream ids is: nothing
+// else would take it out of the pool, and every request sent on it would fail.
+// A request that failed on its own says nothing about the connection.
+func TestH2ConnSenderRetiresAConnectionThatIsNotUsable(t *testing.T) {
+	tests := []struct {
+		name        string
+		err         error
+		wantRetired bool
+	}{
+		{name: "client conn not usable", err: errors.New(h2ErrClientConnUnusable), wantRetired: true},
+		{name: "stream reset", err: http2.StreamError{Code: http2.ErrCodeCancel}},
+		{name: "unrelated error", err: errors.New("boom")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newRawH2Server(t)
+			_, pool := newWatchedPool(t, s.addr())
+			w, err := pool.AddConn()
+			require.NoError(t, err)
+			require.Eventually(t, w.IsReady, 5*time.Second, time.Millisecond)
+			req, err := http.NewRequest(http.MethodGet, s.url()+"/", nil)
+			require.NoError(t, err)
+
+			(&h2ConnSender{wrapper: w, pool: pool}).retireIfUnusable(req, tt.err)
+
+			want := connpool.StateActive
+			if tt.wantRetired {
+				want = connpool.StateRetiring
+			}
+			assert.Equal(t, want, w.GetState())
+		})
+	}
 }
 
 func newBackoffTestPeer(t *testing.T, addr string) *httpPeer {

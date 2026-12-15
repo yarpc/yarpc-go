@@ -22,11 +22,16 @@ package grpc
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"go.uber.org/yarpc/api/peer"
 	"go.uber.org/yarpc/peer/abstractpeer"
 	"go.uber.org/yarpc/transport/internal/connpool"
+	"go.uber.org/yarpc/yarpcerrors"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
@@ -51,12 +56,20 @@ type grpcPeer struct {
 	// health watch is plugged in through pool.OnConnAdded.
 	pool *connpool.Pool[*grpc.ClientConn]
 
+	// statusMu makes recomputeConnectionStatus's scan and publish atomic, so
+	// concurrent callers (each connection's watcher, reactivation) cannot
+	// overwrite a newer status with a stale one.
+	statusMu sync.Mutex
+
 	// startupPool is the snapshot at peer creation (TransportOptions, YAML,
 	// outbound overlay). livePoolCfg() overlays the live provider on top.
 	startupPool          connpool.Config
 	outboundLiveProvider LiveConnectionPoolProvider // per-outbound hook; nil uses the global hook
 	lastValidLivePool    atomic.Value               // connpool.Config, last snapshot that passed validation
 	invalidLiveWarned    atomic.Bool                // warn once per invalid live streak; skip later ticks until valid again
+
+	// notReadyTimeout overrides grpcNotReadyTimeout when positive (tests only).
+	notReadyTimeout time.Duration
 }
 
 func (t *Transport) newPeer(address string, options *dialOptions) (*grpcPeer, error) {
@@ -109,6 +122,12 @@ func (t *Transport) newPeer(address string, options *dialOptions) (*grpcPeer, er
 	p.pool = connpool.NewPool(p.ctx, p.livePoolCfg, dial, t.options.logger, p.HostPort(), connpool.NewReporter(t.metrics))
 	p.pool.LogPrefix = "grpc"
 	p.pool.OnConnAdded = p.monitorConnWrapper
+	p.pool.OnConnReactivated = p.recomputeConnectionStatus
+	// grpc.Dial returns before the channel can serve, so new connections start
+	// not ready. The watcher-maintained flag can lag the channel, so
+	// scale-down also re-checks the channel directly.
+	p.pool.ReadyNow = connReadyNow
+	p.pool.ConfirmReady = connReadyNow
 
 	// All connections are created via the pool's AddConn -- no special primary
 	// connection. ScaleDownFloor is 1 when scaling is off and min capped by max
@@ -127,10 +146,44 @@ func (t *Transport) newPeer(address string, options *dialOptions) (*grpcPeer, er
 	return p, nil
 }
 
-// pickConn returns the active connection in the pool with the lowest current
-// stream count. Returns nil if the pool contains no active connections.
+// pickConn returns the least-loaded active connection, preferring ready ones,
+// or nil if there is none.
 func (p *grpcPeer) pickConn() *connpool.Wrapper[*grpc.ClientConn] {
 	return p.pool.PickConn()
+}
+
+// acquireConn is pickConn, but waits within ctx for the pool to supply a
+// connection when it has none (see connpool.Pool.AcquireConn).
+func (p *grpcPeer) acquireConn(ctx context.Context) (*connpool.Wrapper[*grpc.ClientConn], error) {
+	conn, err := p.pool.AcquireConn(ctx)
+	if err != nil {
+		return nil, p.acquireError(ctx, err)
+	}
+	return conn, nil
+}
+
+// acquireStream is acquireConn that also claims a stream slot (see
+// connpool.Pool.AcquireStream). Caller must call conn.DecStreamCount.
+func (p *grpcPeer) acquireStream(ctx context.Context) (*connpool.Wrapper[*grpc.ClientConn], error) {
+	conn, err := p.pool.AcquireStream(ctx)
+	if err != nil {
+		return nil, p.acquireError(ctx, err)
+	}
+	return conn, nil
+}
+
+// acquireError maps an acquire failure to a YARPC error. Only the caller's
+// own deadline or cancellation maps to DeadlineExceeded/Cancelled; a dial
+// error that wraps context.DeadlineExceeded (e.g. a dial timeout) means the
+// peer is unavailable.
+func (p *grpcPeer) acquireError(ctx context.Context, err error) error {
+	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return yarpcerrors.DeadlineExceededErrorf("timed out waiting for a connection to peer %s", p.HostPort())
+		}
+		return yarpcerrors.CancelledErrorf("canceled while waiting for a connection to peer %s", p.HostPort())
+	}
+	return yarpcerrors.UnavailableErrorf("no available connections for peer %s: %v", p.HostPort(), err)
 }
 
 // tryScaleUp triggers a background goroutine to satisfy the need for more
@@ -140,13 +193,32 @@ func (p *grpcPeer) tryScaleUp(leastLoadedConn *connpool.Wrapper[*grpc.ClientConn
 	p.pool.TryScaleUp(leastLoadedConn)
 }
 
-// monitorConnWrapper is the pool's OnConnAdded callback, which the pool runs in
-// its own goroutine. It runs the per-connection health loop: it watches gRPC
-// connectivity state changes, keeps the peer status up to date, and triggers
-// reconnection when a connection goes idle. It cleans up when the wrapper's
-// context is cancelled (i.e. when the peer is stopped or the connection is
-// evicted by the pool), and per the OnConnAdded contract must call Remove and
-// then ConnDone exactly once.
+// grpcNotReadyTimeout is how long a channel may stay not Ready (initially, or
+// after leaving Ready) before it is retired. It matches grpc-go's default
+// minConnectTimeout.
+//
+// Each replacement channel restarts grpc-go's own reconnect backoff at its
+// base delay, so for a peer that stays down this cycle makes connection
+// attempts more often than a single long-lived channel would.
+const grpcNotReadyTimeout = 20 * time.Second
+
+// connReadyNow is the pool's ReadyNow and ConfirmReady hook.
+func connReadyNow(c *grpc.ClientConn) bool { return c.GetState() == connectivity.Ready }
+
+// monitorConnWrapper is the pool's OnConnAdded callback. It watches the
+// channel's connectivity state, keeps the peer status current, and:
+//
+//   - marks the connection ready when the channel reaches Ready;
+//   - retires it if it is not Ready within grpcNotReadyTimeout of being added
+//     or of leaving Ready. A channel that never connected is also marked
+//     failed, so the replacement dial is subject to backoff;
+//   - when a channel leaves Ready, retires it at once only if it is surplus
+//     (see isSurplus); otherwise grpc-go gets until the deadline to recover it
+//     in place.
+//
+// Retirement is graceful: in-flight calls finish before the channel closes.
+// Per the OnConnAdded contract it calls Remove and then ConnDone exactly once,
+// after the wrapper's context is cancelled.
 func (p *grpcPeer) monitorConnWrapper(w *connpool.Wrapper[*grpc.ClientConn]) {
 	defer func() {
 		_ = w.Conn.Close()
@@ -164,19 +236,44 @@ func (p *grpcPeer) monitorConnWrapper(w *connpool.Wrapper[*grpc.ClientConn]) {
 		p.pool.ConnDone()
 	}()
 
-	var grpcStatus connectivity.State
+	timeout := grpcNotReadyTimeout
+	if p.notReadyTimeout > 0 {
+		timeout = p.notReadyTimeout
+	}
+	// deadline is when a not-Ready channel is retired; zero while Ready. It is
+	// not extended by intermediate state changes (Connecting, TransientFailure).
+	var deadline time.Time
+	if !w.IsReady() {
+		deadline = time.Now().Add(timeout)
+	}
 	for {
-		grpcStatus = w.Conn.GetState()
-
-		// When a connection falls back to IDLE, no automatic reconnection
-		// happens. There are two options:
-		// - Let the next outgoing call trigger reconnection, but this may
-		//   lead to a failed request if the host is unreachable or a context
-		//   deadline occurs before the connection is re-established.
-		// - Reconnect manually so the connection is ready before the next call.
-		// We choose the second option.
-		if grpcStatus == connectivity.Idle {
-			w.Conn.Connect()
+		state := w.Conn.GetState()
+		retired := false
+		switch {
+		case state == connectivity.Ready:
+			p.pool.MarkReady(w)
+			deadline = time.Time{}
+		default:
+			if w.IsReady() {
+				// It was ready and has just left Ready.
+				w.SetReady(false)
+				// Update the peer status first so the peer list stops routing
+				// here. Retiring below cannot change it: that requires another
+				// Ready connection.
+				p.recomputeConnectionStatus()
+				deadline = time.Now().Add(timeout)
+				reason := fmt.Errorf("grpc channel left Ready for %s, and another connection is ready", state)
+				retired = p.pool.RetireIf(w, reason, func() bool {
+					return w.IsActive() && p.isSurplus(w)
+				})
+			}
+			if state == connectivity.Idle && !retired {
+				// grpc-go does not reconnect an idle channel by itself.
+				w.Conn.Connect()
+			}
+		}
+		if retired {
+			break
 		}
 
 		// If this connection is Ready the peer is Available regardless of
@@ -187,14 +284,60 @@ func (p *grpcPeer) monitorConnWrapper(w *connpool.Wrapper[*grpc.ClientConn]) {
 		// but the caller (abstractlist.stop) may already hold it while
 		// waiting on p.wait().
 		if p.ctx.Err() != nil {
-			break
+			return
 		}
 		p.recomputeConnectionStatus()
 
-		if !w.Conn.WaitForStateChange(w.Context(), grpcStatus) {
-			break
+		// Bound the wait by the deadline so a channel stuck in one state is
+		// still retired.
+		waitCtx, cancelWait := w.Context(), context.CancelFunc(func() {})
+		if !deadline.IsZero() {
+			waitCtx, cancelWait = context.WithDeadline(waitCtx, deadline)
+		}
+		changed := w.Conn.WaitForStateChange(waitCtx, state)
+		cancelWait()
+		if changed {
+			continue
+		}
+		if w.Context().Err() != nil {
+			return
+		}
+		if w.Conn.GetState() != state {
+			// Changed just as the deadline passed; re-evaluate.
+			continue
+		}
+		err := fmt.Errorf("grpc channel not ready after %s: %s", timeout, state)
+		if !w.EverReady() {
+			p.pool.MarkFailed(w, err)
+		}
+		p.pool.Retire(w, err)
+		break
+	}
+
+	// Retired: update the peer status, then wait for in-flight calls to drain.
+	if p.ctx.Err() == nil {
+		p.recomputeConnectionStatus()
+	}
+	<-w.Context().Done()
+}
+
+// isSurplus reports whether w can be retired without leaving the peer short:
+// another active connection's channel is Ready and the pool is above its
+// floor. It checks channels directly because other watchers' ready flags may
+// lag when a whole peer goes down at once. It runs under the pool's stateMu
+// (via RetireIf).
+func (p *grpcPeer) isSurplus(w *connpool.Wrapper[*grpc.ClientConn]) bool {
+	active, otherReady := 0, false
+	for _, c := range p.pool.LoadConns() {
+		if !c.IsActive() {
+			continue
+		}
+		active++
+		if c != w && c.Conn.GetState() == connectivity.Ready {
+			otherReady = true
 		}
 	}
+	return otherReady && active > connpool.ScaleDownFloor(p.livePoolCfg())
 }
 
 // recomputeConnectionStatus derives the YARPC peer status from the aggregate
@@ -203,6 +346,12 @@ func (p *grpcPeer) monitorConnWrapper(w *connpool.Wrapper[*grpc.ClientConn]) {
 // connecting (and none are Ready), and Unavailable if the pool is empty or
 // all connections are in a terminal/unknown state.
 func (p *grpcPeer) recomputeConnectionStatus() {
+	if p.ctx.Err() != nil {
+		return
+	}
+	// Serialize the scan with publication, so that a scan started before
+	// reactivation cannot later overwrite the restored peer status.
+	p.statusMu.Lock()
 	conns := p.pool.LoadConns()
 	best := peer.Unavailable
 	for _, c := range conns {
@@ -218,18 +367,15 @@ func (p *grpcPeer) recomputeConnectionStatus() {
 			best = peer.Connecting
 		}
 	}
-	p.setConnectionStatus(best)
-}
-
-func (p *grpcPeer) setConnectionStatus(status peer.ConnectionStatus) {
+	p.Peer.SetStatus(best)
+	p.statusMu.Unlock()
+	p.Peer.NotifyStatusChanged()
 	p.t.options.logger.Debug(
 		"peer status change",
-		zap.String("status", status.String()),
+		zap.String("status", best.String()),
 		zap.String("peer", p.Peer.Identifier()),
 		zap.String("transport", "grpc"),
 	)
-	p.Peer.SetStatus(status)
-	p.Peer.NotifyStatusChanged()
 }
 
 // StartRequest and EndRequest are no-ops now.

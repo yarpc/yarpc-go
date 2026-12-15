@@ -24,6 +24,7 @@ import (
 	"context"
 	"io/ioutil"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gogo/status"
@@ -214,12 +215,10 @@ func (o *Outbound) invoke(
 		}
 	}
 
-	// Pick the pool connection with the fewest active streams.
-	conn := grpcPeer.pickConn()
-	if conn == nil {
-		return yarpcerrors.UnavailableErrorf("no available connections for peer %s", grpcPeer.HostPort())
+	conn, err := grpcPeer.acquireStream(ctx)
+	if err != nil {
+		return err
 	}
-	conn.IncStreamCount()
 	defer conn.DecStreamCount()
 	grpcPeer.tryScaleUp(conn)
 
@@ -360,19 +359,16 @@ func (o *Outbound) stream(
 		return nil, err
 	}
 
-	// Pick the pool connection with the fewest active streams.
-	conn := grpcPeer.pickConn()
-	if conn == nil {
-		onFinish(yarpcerrors.UnavailableErrorf("no available connections for peer %s", grpcPeer.HostPort()))
-		return nil, yarpcerrors.UnavailableErrorf("no available connections for peer %s", grpcPeer.HostPort())
-	}
-	conn.IncStreamCount()
-	// Wrap the release callback so stream count is decremented when
-	// the stream actually closes, not when stream() returns.
-	release := func(err error) {
-		conn.DecStreamCount()
+	conn, err := grpcPeer.acquireStream(ctx)
+	if err != nil {
 		onFinish(err)
+		return nil, err
 	}
+	// Hold the stream slot until grpc-go finishes the RPC (grpc.OnFinish), not
+	// when the YARPC stream wrapper finishes: after CloseSend the RPC is still
+	// open, and releasing early would let a retiring connection close under it.
+	// OnceFunc because both OnFinish and the error paths below may release.
+	releaseConn := sync.OnceFunc(conn.DecStreamCount)
 	grpcPeer.tryScaleUp(conn)
 
 	tracer := o.t.options.tracer
@@ -386,7 +382,8 @@ func (o *Outbound) stream(
 
 	if err := tracer.Inject(span.Context(), opentracing.HTTPHeaders, mdReadWriter(md)); err != nil {
 		span.Finish()
-		release(err)
+		releaseConn()
+		onFinish(err)
 		return nil, err
 	}
 
@@ -398,16 +395,19 @@ func (o *Outbound) stream(
 			ServerStreams: true,
 		},
 		fullMethod,
+		grpc.OnFinish(func(error) { releaseConn() }),
 	)
 	if err != nil {
 		span.Finish()
-		release(err)
+		releaseConn()
+		onFinish(err)
 		return nil, err
 	}
-	stream := newClientStream(streamCtx, req, clientStream, span, release)
+	stream := newClientStream(streamCtx, req, clientStream, span, onFinish)
 	tClientStream, err := transport.NewClientStream(stream)
 	if err != nil {
-		release(err)
+		releaseConn()
+		onFinish(err)
 		span.Finish()
 		return nil, err
 	}

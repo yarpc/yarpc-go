@@ -72,10 +72,20 @@
 //
 // Each peer of an outbound that uses UseHTTP2 owns a pool of HTTP/2
 // connections instead of a single one, because a connection carries at most
-// SETTINGS_MAX_CONCURRENT_STREAMS requests at a time. The pool dials its first
-// connection on the peer's first request, opens another when every connection
-// reaches ScaleUpThreshold of MaxConcurrentStreams, and drains and closes
-// connections again as load falls, between MinConnections and MaxConnections.
+// SETTINGS_MAX_CONCURRENT_STREAMS requests at a time; a request that finds
+// its connection at that limit waits for a free stream.
+//
+// Outbounds built from configuration or with NewSingleOutbound dial
+// MinConnections connections (one if dynamic scaling is off) when the
+// transport starts; outbounds built with NewOutbound dial on the peer's first
+// request. A connection is preferred once it answers a ping. A connection that
+// stops answering, or whose peer sends GOAWAY, takes no new requests, is
+// closed once its requests finish, and is replaced if the pool falls below
+// MinConnections. A connection that never answered counts as a failed
+// connect, and repeated failures back off redialing. The pool opens another
+// connection when every connection reaches ScaleUpThreshold of
+// MaxConcurrentStreams, and drains connections again as load falls, between
+// MinConnections and MaxConnections.
 // It is tuned with the MaxConcurrentStreams, ScaleUpThreshold, ScaleDownGap,
 // MinConnections, MaxConnections, ConnIdleTimeout, ScalingMonitorInterval and
 // WithDynamicConnectionScaling options, with the clientConnectionPool section

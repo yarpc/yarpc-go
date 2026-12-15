@@ -102,6 +102,28 @@ func (t *Transport) configuredOutboundPeerTransport(key string, isolate bool, op
 	return d
 }
 
+// warmingPeerTransport returns, for an HTTP/2 outbound, a copy of
+// peerTransport (a *Transport or *Dialer) whose retained peers are warmed
+// (see httpPeer.warmH2). The copy keeps the same connection scope, so it
+// retains and releases the same peers. Otherwise peerTransport is returned
+// unchanged.
+func warmingPeerTransport(peerTransport peer.Transport, useHTTP2 bool) peer.Transport {
+	if !useHTTP2 {
+		return peerTransport
+	}
+	switch pt := peerTransport.(type) {
+	case *Transport:
+		return &Dialer{trans: pt, options: &dialOptions{warmH2: true}}
+	case *Dialer:
+		warm := *pt
+		options := *pt.options
+		options.warmH2 = true
+		warm.options = &options
+		return &warm
+	}
+	return peerTransport
+}
+
 // RetainPeer retains the identified peer.
 func (d *Dialer) RetainPeer(id peer.Identifier, ps peer.Subscriber) (peer.Peer, error) {
 	return d.trans.retainPeer(id, d.options, d.connectionScope, ps)

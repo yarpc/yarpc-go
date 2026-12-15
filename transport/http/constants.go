@@ -45,9 +45,10 @@ var (
 	defaultHTTP2PingTimeout     = 10 * time.Second
 	defaultHTTP2ReadIdleTimeout = 15 * time.Second
 	// defaultH2ConnHealthPollInterval is how often each peer's HTTP/2
-	// connection pool checks whether its connection(s) can still take new
-	// requests. http2.ClientConn has no blocking wait-for-state-change
-	// primitive (unlike grpc.ClientConn), so health is polled instead.
+	// connection pool polls each connection's state and pings it; a ping
+	// unanswered for defaultHTTP2PingTimeout retires the connection. GOAWAY
+	// and broken connections are reported immediately (see h2ConnDeaths);
+	// polling is the fallback.
 	defaultH2ConnHealthPollInterval = 5 * time.Second
 	// defaultH2PoolConfig is the connection pool every peer of an HTTP/2
 	// outbound starts from. The values match the gRPC transport's defaults

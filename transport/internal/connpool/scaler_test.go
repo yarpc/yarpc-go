@@ -63,6 +63,189 @@ func TestScaler_TryScaleUpNoopBelowThreshold(t *testing.T) {
 	assert.Len(t, p.LoadConns(), 1)
 }
 
+func TestScaler_DrainRechecksReadyCapacityAfterRetirement(t *testing.T) {
+	p, _ := newTestPool(t, baseConfig())
+	require.NoError(t, p.Start(3, false))
+	defer func() { p.Stop(); p.Wait() }()
+
+	conns := p.LoadConns()
+	conns[2].SetReady(false) // recovering, so it still counts toward the floor
+	require.True(t, p.Retire(conns[1], errors.New("left Ready")))
+	require.False(t, p.tryDrain(conns[0], 1), "the previous scale-down target is now the last ready connection")
+	require.Same(t, conns[0], p.PickConn())
+}
+
+func TestScaler_DrainRechecksTheFloorAfterRetirement(t *testing.T) {
+	cfg := baseConfig()
+	cfg.MinConnections = 2
+	p, _ := newTestPool(t, cfg)
+	require.NoError(t, p.Start(3, false))
+	defer func() { p.Stop(); p.Wait() }()
+
+	conns := p.LoadConns()
+	require.True(t, p.Retire(conns[1], errors.New("left Ready")))
+
+	require.False(t, p.tryDrain(conns[0], 2), "another connection is ready, but draining this one leaves the pool below its floor")
+	require.Equal(t, StateActive, conns[0].GetState())
+}
+
+// A connection is drained because another can serve. When the transport can say
+// whether it does, its word is taken over the ready flag, which its watcher
+// keeps and can be late with.
+func TestScaler_MaybeScaleDownDoesNotDrainTheOnlyConnectionThatCanServe(t *testing.T) {
+	p, _ := newTestPool(t, baseConfig())
+	require.NoError(t, p.Start(2, false))
+	defer func() { p.Stop(); p.Wait() }()
+
+	conns := p.LoadConns()
+	require.Len(t, conns, 2)
+	// Both are flagged ready, but the second has stopped being ready and its
+	// watcher has not noticed.
+	p.ConfirmReady = func(c *fakeConn) bool { return c != conns[1].Conn }
+
+	p.MaybeScaleDown()
+
+	assert.Equal(t, StateActive, conns[0].GetState(), "the connection that can serve is kept")
+	assert.Equal(t, StateActive, conns[1].GetState())
+	assert.Same(t, conns[0], p.PickConn())
+
+	require.True(t, p.tryDrain(conns[1], 1), "the one that cannot serve is drained for the one that can")
+}
+
+// Draining a ready connection leaves its load to the ready ones, so it needs at
+// least the floor of them. A connection that is flagged ready but is not does
+// not count.
+func TestScaler_TryDrainNeedsAFloorOfReadyConnectionsToRemain(t *testing.T) {
+	cfg := baseConfig()
+	cfg.MinConnections = 2
+	p, _ := newTestPool(t, cfg)
+	require.NoError(t, p.Start(3, false))
+	defer func() { p.Stop(); p.Wait() }()
+	conns := p.LoadConns()
+	require.Len(t, conns, 3)
+
+	conns[2].SetReady(false) // recovering
+	require.False(t, p.tryDrain(conns[0], 2), "one other conn is ready, and the floor is two")
+	require.Equal(t, StateActive, conns[0].GetState())
+
+	conns[2].SetReady(true)
+	p.ConfirmReady = func(c *fakeConn) bool { return c != conns[2].Conn }
+	require.False(t, p.tryDrain(conns[0], 2), "flagged ready, but the transport says it is not")
+	require.Equal(t, StateActive, conns[0].GetState())
+
+	p.ConfirmReady = nil
+	require.True(t, p.tryDrain(conns[0], 2), "two others are ready")
+	require.Equal(t, StateDraining, conns[0].GetState())
+}
+
+// A spare that cannot serve yet (or any more) is reactivated only when no spare
+// can, so that it does not stand in for a ready one.
+func TestScaler_ReactivateIdleConnPrefersASpareThatCanServe(t *testing.T) {
+	tests := []struct {
+		desc   string
+		spares []*Wrapper[*fakeConn]
+		want   int // the spare that is reactivated
+	}{
+		{
+			desc: "a ready draining spare before an idle one that is not ready",
+			spares: []*Wrapper[*fakeConn]{
+				notReady(makeWrapper(StateIdle, 0)),
+				makeWrapper(StateDraining, 5),
+			},
+			want: 1,
+		},
+		{
+			desc: "a ready draining spare before an idle one that has left Ready",
+			spares: []*Wrapper[*fakeConn]{
+				leftReady(makeWrapper(StateIdle, 0)),
+				makeWrapper(StateDraining, 5),
+			},
+			want: 1,
+		},
+		{
+			desc: "ready spares go idle first",
+			spares: []*Wrapper[*fakeConn]{
+				makeWrapper(StateDraining, 5),
+				notReady(makeWrapper(StateIdle, 0)),
+				makeWrapper(StateIdle, 0),
+			},
+			want: 2,
+		},
+		{
+			desc: "a ready draining spare before a draining one that is not ready",
+			spares: []*Wrapper[*fakeConn]{
+				notReady(makeWrapper(StateDraining, 1)),
+				makeWrapper(StateDraining, 9),
+			},
+			want: 1,
+		},
+		{
+			desc: "with no spare that can serve, an idle one is taken before a draining one",
+			spares: []*Wrapper[*fakeConn]{
+				notReady(makeWrapper(StateDraining, 1)),
+				notReady(makeWrapper(StateIdle, 0)),
+			},
+			want: 1,
+		},
+		{
+			desc: "with no spare that can serve, a draining one is still taken",
+			spares: []*Wrapper[*fakeConn]{
+				notReady(makeWrapper(StateDraining, 1)),
+			},
+			want: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.desc, func(t *testing.T) {
+			p := newBarePool(t, baseConfig(), nil, tt.spares...)
+
+			require.True(t, p.hasConnToReactivate())
+			require.True(t, p.ReactivateIdleConn())
+
+			for i, w := range tt.spares {
+				if i == tt.want {
+					assert.Equal(t, StateActive, w.GetState(), "spare[%d] is reactivated", i)
+				} else {
+					assert.NotEqual(t, StateActive, w.GetState(), "spare[%d] is left alone", i)
+				}
+			}
+		})
+	}
+
+	t.Run("the transport's word is taken over the ready flag", func(t *testing.T) {
+		idle, draining := makeWrapper(StateIdle, 0), makeWrapper(StateDraining, 5)
+		p := newBarePool(t, baseConfig(), nil, idle, draining)
+		// The idle spare is flagged ready, but its transport says it is not.
+		p.ConfirmReady = func(c *fakeConn) bool { return c != idle.Conn }
+
+		require.True(t, p.ReactivateIdleConn())
+
+		assert.Equal(t, StateActive, draining.GetState())
+		assert.Equal(t, StateIdle, idle.GetState())
+	})
+}
+
+func TestScaler_SurplusRetirementRechecksAfterDrain(t *testing.T) {
+	p, _ := newTestPool(t, baseConfig())
+	require.NoError(t, p.Start(2, false))
+	defer func() { p.Stop(); p.Wait() }()
+
+	conns := p.LoadConns()
+	require.True(t, p.tryDrain(conns[0], 1))
+	require.False(t, p.RetireIf(conns[1], errors.New("left Ready"), func() bool {
+		return p.activeConnCount() > 1 && conns[0].IsActive()
+	}), "a previously surplus connection now holds the floor")
+	require.Same(t, conns[1], p.PickConn())
+
+	called := false
+	p.OnConnReactivated = func() {
+		called = true
+		assert.True(t, conns[0].IsActive())
+	}
+	require.True(t, p.ReactivateIdleConn())
+	require.True(t, called)
+}
+
 func TestScaler_TryScaleUpNoopWhenDynamicScalingDisabled(t *testing.T) {
 	cfg := baseConfig()
 	cfg.DynamicScalingEnabled = false
@@ -510,6 +693,19 @@ func TestScaler_EvaluateScalingDoesNotFillWhenScalingDisabled(t *testing.T) {
 	assert.Len(t, p.LoadConns(), 1)
 }
 
+func TestScaler_EvaluateScalingFillsEmptyPoolWhenScalingDisabled(t *testing.T) {
+	cfg := baseConfig()
+	cfg.DynamicScalingEnabled = false
+	cfg.MinConnections = 3
+	p, _ := newTestPool(t, cfg)
+	require.NoError(t, p.Start(0, false))
+	defer func() { p.Stop(); p.Wait() }()
+
+	p.EvaluateScaling()
+
+	assert.Len(t, p.LoadConns(), 1, "an empty pool keeps one connection even when scaling is off")
+}
+
 func TestScaler_FillReactivatesIdleBeforeDialing(t *testing.T) {
 	cfg := baseConfig()
 	cfg.MinConnections = 2
@@ -579,7 +775,7 @@ func TestScaler_FillReturnsOnDialError(t *testing.T) {
 	p.ensureMinConnections()
 
 	assert.Len(t, p.LoadConns(), 1)
-	assert.Equal(t, int32(2), calls.Load(), "fill gives up after the first failed dial")
+	assert.Equal(t, int32(3), calls.Load(), "the initial dial, then one batch for the two missing; a failed batch ends the pass")
 	assert.Equal(t, int32(0), atomic.LoadInt32(&p.isScaling))
 }
 
@@ -836,6 +1032,20 @@ func makeWrapper(state State, streams int32) *Wrapper[*fakeConn] {
 	return w
 }
 
+// notReady makes w a connection that has not become ready yet, and returns it,
+// for pools that mix ready connections with ones that are still connecting.
+func notReady(w *Wrapper[*fakeConn]) *Wrapper[*fakeConn] {
+	w.setInitialReady(false)
+	return w
+}
+
+// leftReady makes w a connection that was ready and is not now, and returns it:
+// one whose transport is giving it the chance to recover.
+func leftReady(w *Wrapper[*fakeConn]) *Wrapper[*fakeConn] {
+	w.SetReady(false)
+	return w
+}
+
 // makeIdleWrapper builds an idle wrapper whose idle timestamp is idleAt (the
 // zero time leaves it unset).
 func makeIdleWrapper(idleAt time.Time) *Wrapper[*fakeConn] {
@@ -1032,6 +1242,8 @@ func TestScaler_MaybeScaleDownPerConnBranches(t *testing.T) {
 	minTwo := scaleDownCfg()
 	minTwo.MinConnections = 2
 	minTwo.MaxConnections = 0
+	scalingOff := scaleDownCfg()
+	scalingOff.DynamicScalingEnabled = false
 
 	tests := []struct {
 		desc       string
@@ -1135,6 +1347,200 @@ func TestScaler_MaybeScaleDownPerConnBranches(t *testing.T) {
 			cfg:        scaleDownCfg(),
 			wantStates: []State{StateDraining, StateActive, StateDraining, StateActive},
 		},
+		{
+			desc: "a not-ready conn drains before a more loaded ready one",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 30),
+				notReady(makeWrapper(StateActive, 0)),
+				makeWrapper(StateActive, 10),
+			},
+			cfg:        scaleDownCfg(),
+			wantStates: []State{StateActive, StateDraining, StateActive},
+		},
+		{
+			// The most-loaded rule alone would drain the only conn that can serve.
+			desc: "the only ready conn is kept over a not-ready one",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 5),
+				notReady(makeWrapper(StateActive, 0)),
+			},
+			cfg:        scaleDownCfg(),
+			wantStates: []State{StateActive, StateDraining},
+		},
+		{
+			// capacityAfterDrain = 80, and 85 streams need the not-ready conn.
+			desc: "a not-ready conn counts as capacity, so load that needs it blocks the drain",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 85),
+				notReady(makeWrapper(StateActive, 0)),
+			},
+			cfg:        scaleDownCfg(),
+			wantStates: []State{StateActive, StateActive},
+		},
+		{
+			desc: "scaling off drains the least-loaded not-ready conn",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 20),
+				notReady(makeWrapper(StateActive, 7)),
+				notReady(makeWrapper(StateActive, 3)),
+			},
+			cfg:        scalingOff,
+			wantStates: []State{StateActive, StateActive, StateDraining},
+		},
+		{
+			desc: "with no conn ready the usual most-loaded rule applies",
+			conns: []*Wrapper[*fakeConn]{
+				notReady(makeWrapper(StateActive, 10)),
+				notReady(makeWrapper(StateActive, 30)),
+				notReady(makeWrapper(StateActive, 20)),
+			},
+			cfg:        scaleDownCfg(),
+			wantStates: []State{StateActive, StateDraining, StateActive},
+		},
+		{
+			desc: "a not-ready conn does not take the pool below the floor",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 10),
+				notReady(makeWrapper(StateActive, 0)),
+			},
+			cfg:        minTwo,
+			wantStates: []State{StateActive, StateActive},
+		},
+		{
+			// It was ready, so it is being given the chance to recover. The
+			// ready extra goes the usual way: the most loaded.
+			desc: "a conn that has left Ready is never drained, a ready extra is",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 30),
+				leftReady(makeWrapper(StateActive, 0)),
+				makeWrapper(StateActive, 10),
+			},
+			cfg:        scaleDownCfg(),
+			wantStates: []State{StateDraining, StateActive, StateActive},
+		},
+		{
+			// Draining the ready one would leave only the one that cannot serve.
+			desc: "the last ready conn is kept while another is recovering",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 5),
+				leftReady(makeWrapper(StateActive, 0)),
+			},
+			cfg:        scaleDownCfg(),
+			wantStates: []State{StateActive, StateActive},
+		},
+		{
+			desc: "the last ready conn is kept while another is recovering, with scaling off",
+			conns: []*Wrapper[*fakeConn]{
+				leftReady(makeWrapper(StateActive, 0)),
+				makeWrapper(StateActive, 5),
+			},
+			cfg:        scalingOff,
+			wantStates: []State{StateActive, StateActive},
+		},
+		{
+			desc: "a conn that never was ready drains before one that is recovering",
+			conns: []*Wrapper[*fakeConn]{
+				leftReady(makeWrapper(StateActive, 0)),
+				notReady(makeWrapper(StateActive, 0)),
+				makeWrapper(StateActive, 5),
+			},
+			cfg:        scaleDownCfg(),
+			wantStates: []State{StateActive, StateDraining, StateActive},
+		},
+		{
+			desc: "when every conn has left Ready none is drained",
+			conns: []*Wrapper[*fakeConn]{
+				leftReady(makeWrapper(StateActive, 0)),
+				leftReady(makeWrapper(StateActive, 0)),
+				leftReady(makeWrapper(StateActive, 0)),
+			},
+			cfg:        scaleDownCfg(),
+			wantStates: []State{StateActive, StateActive, StateActive},
+		},
+		{
+			desc: "a recovering conn that is the only active one is kept",
+			conns: []*Wrapper[*fakeConn]{
+				leftReady(makeWrapper(StateActive, 0)),
+			},
+			cfg:        scaleDownCfg(),
+			wantStates: []State{StateActive},
+		},
+		{
+			desc: "scaling off drains the least-loaded ready extra, not a recovering conn",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 20),
+				leftReady(makeWrapper(StateActive, 7)),
+				makeWrapper(StateActive, 3),
+			},
+			cfg:        scalingOff,
+			wantStates: []State{StateActive, StateActive, StateDraining},
+		},
+		{
+			// One ready conn would be left to take 170 streams, and takes 80.
+			desc: "a recovering conn is not capacity for draining a ready one, so heavy load blocks the drain",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 85),
+				makeWrapper(StateActive, 85),
+				leftReady(makeWrapper(StateActive, 0)),
+			},
+			cfg:        scaleDownCfg(),
+			wantStates: []State{StateActive, StateActive, StateActive},
+		},
+		{
+			// 90 streams would fit the 160 of a ready conn and a recovering one,
+			// but not the 80 of the ready conn alone.
+			desc: "load that a ready survivor cannot take alone blocks the drain while another conn recovers",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 60),
+				makeWrapper(StateActive, 30),
+				leftReady(makeWrapper(StateActive, 0)),
+			},
+			cfg:        scaleDownCfg(),
+			wantStates: []State{StateActive, StateActive, StateActive},
+		},
+		{
+			desc: "light load lets a ready extra drain while another conn recovers",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 40),
+				makeWrapper(StateActive, 20),
+				leftReady(makeWrapper(StateActive, 0)),
+			},
+			cfg:        scaleDownCfg(),
+			wantStates: []State{StateDraining, StateActive, StateActive},
+		},
+		{
+			// Two ready conns are the floor, and the recovering one is no
+			// replacement for either.
+			desc: "a recovering conn does not let a ready conn drain below a floor of ready conns",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 70),
+				makeWrapper(StateActive, 20),
+				leftReady(makeWrapper(StateActive, 0)),
+			},
+			cfg:        minTwo,
+			wantStates: []State{StateActive, StateActive, StateActive},
+		},
+		{
+			desc: "ready conns above the floor drain the most loaded",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 30),
+				makeWrapper(StateActive, 20),
+				makeWrapper(StateActive, 10),
+			},
+			cfg:        minTwo,
+			wantStates: []State{StateDraining, StateActive, StateActive},
+		},
+		{
+			desc: "ready conns above the floor still drain while another conn recovers",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 30),
+				leftReady(makeWrapper(StateActive, 0)),
+				makeWrapper(StateActive, 20),
+				makeWrapper(StateActive, 10),
+			},
+			cfg:        minTwo,
+			wantStates: []State{StateDraining, StateActive, StateActive, StateActive},
+		},
 	}
 
 	for _, tt := range tests {
@@ -1149,6 +1555,38 @@ func TestScaler_MaybeScaleDownPerConnBranches(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestScaler_MaybeScaleDownScalesDownRecoveringConnOnceItIsReadyAgain(t *testing.T) {
+	recovering := leftReady(makeWrapper(StateActive, 30))
+	other := makeWrapper(StateActive, 10)
+	p := newBarePool(t, baseConfig(), nil, recovering, other)
+	p.MaybeScaleDown()
+	require.Equal(t, StateActive, recovering.GetState(), "not drained while it recovers")
+	require.Equal(t, StateActive, other.GetState(), "the last ready conn is kept")
+
+	recovering.SetReady(true)
+	p.MaybeScaleDown()
+
+	assert.Equal(t, StateDraining, recovering.GetState(), "ready again, it is an extra like any other")
+}
+
+// A retiring connection is on its way out for good. Nothing the pool does to
+// draining or idle connections reaches it: it is not drained, moved to idle,
+// closed for idling, or reactivated.
+func TestScaler_RetiringConnectionIsLeftAlone(t *testing.T) {
+	retiring := makeWrapper(StateRetiring, 3)
+	active := makeWrapper(StateActive, 0)
+	other := makeWrapper(StateActive, 0)
+	p := newBarePool(t, baseConfig(), nil, retiring, active, other)
+
+	assert.False(t, p.ReactivateIdleConn(), "only idle and draining connections are reactivated")
+	p.CleanupIdleConns()
+	p.MaybeScaleDown()
+
+	assert.Equal(t, StateRetiring, retiring.GetState())
+	assert.NoError(t, retiring.Context().Err())
+	assert.Equal(t, 1, stateCount([]*Wrapper[*fakeConn]{active, other}, StateDraining), "an active conn drains instead")
 }
 
 func TestScaler_MaybeScaleDownLeavesPreExistingDrainingConnAlone(t *testing.T) {
@@ -1166,6 +1604,34 @@ func TestScaler_MaybeScaleDownLeavesPreExistingDrainingConnAlone(t *testing.T) {
 
 	assert.Equal(t, StateDraining, conns[2].GetState(), "pre-existing draining conn must not change state")
 	assert.Equal(t, 1, stateCount(conns[:2], StateDraining), "exactly one active conn should be drained")
+}
+
+// Draining a not-ready conn must not cancel it: calls already waiting on a
+// connecting conn would fail with "client connection is closing".
+func TestScaler_MaybeScaleDownDoesNotCancelNotReadyConn(t *testing.T) {
+	waiting := notReady(makeWrapper(StateActive, 2)) // two calls queued on it
+	p := newBarePool(t, baseConfig(), nil, makeWrapper(StateActive, 0), waiting)
+
+	p.MaybeScaleDown()
+
+	assert.Equal(t, StateDraining, waiting.GetState())
+	assert.NoError(t, waiting.Context().Err())
+}
+
+func TestScaler_MaybeScaleDownLogsWhetherDrainedConnWasReady(t *testing.T) {
+	core, logs := observer.New(zap.InfoLevel)
+	p := newBarePool(t, baseConfig(), nil,
+		makeWrapper(StateActive, 5),
+		notReady(makeWrapper(StateActive, 0)),
+	)
+	p.Logger = zap.New(core)
+	p.LogPrefix = "grpc"
+
+	p.MaybeScaleDown()
+
+	entries := logs.FilterMessage("grpc: scaling down connection pool; marked connection for draining").All()
+	require.Len(t, entries, 1)
+	assert.Equal(t, false, entries[0].ContextMap()["drained_conn_ready"])
 }
 
 func TestScaler_MaybeScaleDownFloorIsMinCappedByMax(t *testing.T) {
@@ -1326,6 +1792,324 @@ func TestScaler_TryScaleUpNilConnNoopWhenMinMet(t *testing.T) {
 	assert.Equal(t, dialedBefore, nextID.Load())
 }
 
+func TestScaler_OverBudget(t *testing.T) {
+	const threshold = 80
+	tests := []struct {
+		desc  string
+		conns []*Wrapper[*fakeConn]
+		pick  int // index of the conn passed as least-loaded; -1 passes nil
+		want  bool
+	}{
+		{
+			desc:  "no conn picked",
+			conns: []*Wrapper[*fakeConn]{makeWrapper(StateActive, 200)},
+			pick:  -1,
+			want:  false,
+		},
+		{
+			desc: "least-loaded conn below the threshold",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 10),
+				makeWrapper(StateActive, 200),
+			},
+			pick: 0,
+			want: false,
+		},
+		{
+			desc: "all ready and the least-loaded conn at the threshold",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 80),
+				makeWrapper(StateActive, 95),
+			},
+			pick: 0,
+			want: true,
+		},
+		{
+			// With every conn ready only the picked conn's own load decides, as
+			// it always has; HTTP/2 relies on this.
+			desc: "all ready: the picked conn's load decides, whatever the others carry",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 85),
+				makeWrapper(StateActive, 0),
+			},
+			pick: 0,
+			want: true,
+		},
+		{
+			desc: "one not-ready conn absorbs an excess of one conn's share",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 90),
+				notReady(makeWrapper(StateActive, 0)),
+			},
+			pick: 0,
+			want: false,
+		},
+		{
+			desc: "excess beyond what the not-ready conn absorbs",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 170),
+				notReady(makeWrapper(StateActive, 0)),
+			},
+			pick: 0,
+			want: true,
+		},
+		{
+			desc: "two not-ready conns absorb twice the excess",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 170),
+				notReady(makeWrapper(StateActive, 0)),
+				notReady(makeWrapper(StateActive, 0)),
+			},
+			pick: 0,
+			want: false,
+		},
+		{
+			desc: "excess beyond two not-ready conns",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 250),
+				notReady(makeWrapper(StateActive, 0)),
+				notReady(makeWrapper(StateActive, 0)),
+			},
+			pick: 0,
+			want: true,
+		},
+		{
+			desc: "a draining conn is not capacity and is not counted as not ready",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 90),
+				notReady(makeWrapper(StateDraining, 0)),
+			},
+			pick: 0,
+			want: true,
+		},
+		{
+			desc: "no conn ready and calls queued on the conns still connecting",
+			conns: []*Wrapper[*fakeConn]{
+				notReady(makeWrapper(StateActive, 85)),
+				notReady(makeWrapper(StateActive, 90)),
+			},
+			pick: 0,
+			want: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.desc, func(t *testing.T) {
+			p := newBarePool(t, baseConfig(), nil, tt.conns...)
+			var picked *Wrapper[*fakeConn]
+			if tt.pick >= 0 {
+				picked = tt.conns[tt.pick]
+			}
+
+			assert.Equal(t, tt.want, p.overBudget(picked, threshold))
+		})
+	}
+}
+
+func TestScaler_ScaleUpNeed(t *testing.T) {
+	const threshold = 80
+	tests := []struct {
+		desc  string
+		conns []*Wrapper[*fakeConn]
+		pick  int // index of the conn passed as least-loaded; -1 passes nil
+		want  int
+	}{
+		{
+			desc:  "no conn picked",
+			conns: []*Wrapper[*fakeConn]{makeWrapper(StateActive, 200)},
+			pick:  -1,
+			want:  0,
+		},
+		{
+			desc: "least-loaded conn below the threshold",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 79),
+				makeWrapper(StateActive, 200),
+			},
+			pick: 0,
+			want: 0,
+		},
+		{
+			desc: "a pool just past its threshold needs one more",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 80),
+				makeWrapper(StateActive, 85),
+			},
+			pick: 0,
+			want: 1,
+		},
+		{
+			// 800 streams fill ten connections' thresholds, so eleven are
+			// needed to bring the average under it, and one is there.
+			desc: "a spike needs as many as it takes to bring the average under the threshold",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 800),
+			},
+			pick: 0,
+			want: 10,
+		},
+		{
+			desc: "ready conns and a spike spread over two",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 400),
+				makeWrapper(StateActive, 400),
+			},
+			pick: 0,
+			want: 9,
+		},
+		{
+			desc: "conns still connecting count toward the need",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 400),
+				notReady(makeWrapper(StateActive, 0)),
+				notReady(makeWrapper(StateActive, 0)),
+			},
+			pick: 0,
+			want: 3,
+		},
+		{
+			desc: "enough conns still connecting means none more",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 170),
+				notReady(makeWrapper(StateActive, 0)),
+				notReady(makeWrapper(StateActive, 0)),
+			},
+			pick: 0,
+			want: 0,
+		},
+		{
+			desc: "a conn that is recovering counts toward the need, as one connecting does",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 170),
+				leftReady(makeWrapper(StateActive, 0)),
+				leftReady(makeWrapper(StateActive, 0)),
+			},
+			pick: 0,
+			want: 0,
+		},
+		{
+			desc: "draining and retiring conns are not capacity",
+			conns: []*Wrapper[*fakeConn]{
+				makeWrapper(StateActive, 85),
+				makeWrapper(StateDraining, 0),
+				makeWrapper(StateRetiring, 0),
+			},
+			pick: 0,
+			want: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.desc, func(t *testing.T) {
+			p := newBarePool(t, baseConfig(), nil, tt.conns...)
+			var picked *Wrapper[*fakeConn]
+			if tt.pick >= 0 {
+				picked = tt.conns[tt.pick]
+			}
+
+			assert.Equal(t, tt.want, p.scaleUpNeed(picked, threshold))
+		})
+	}
+
+	t.Run("a zero threshold needs one", func(t *testing.T) {
+		w := makeWrapper(StateActive, 0)
+		p := newBarePool(t, baseConfig(), nil, w)
+
+		assert.Equal(t, 1, p.scaleUpNeed(w, 0))
+	})
+}
+
+// A spike that needs several connections dials them together, not one per call.
+func TestScaler_TryScaleUpDialsEveryConnectionASpikeNeedsAtOnce(t *testing.T) {
+	cfg := baseConfig()
+	cfg.MaxConcurrentStreams = 100 // threshold = 80
+	cfg.MaxConnections = 20
+	p, nextID := newTestPool(t, cfg)
+	require.NoError(t, p.Start(1, false))
+	defer func() { p.Stop(); p.Wait() }()
+	saturated := p.LoadConns()[0]
+	for range 250 { // three thresholds' worth: four connections in all
+		saturated.IncStreamCount()
+	}
+
+	p.TryScaleUp(saturated)
+	waitForScaleUpToFinish(t, p)
+
+	assert.EqualValues(t, 4, nextID.Load(), "one call dials the three more the load needs")
+	assert.Len(t, p.LoadConns(), 4)
+}
+
+// A retiring connection is on its way out and does not hold up its
+// replacement: it does not count toward MaxConnections.
+func TestScaler_TryScaleUpIgnoresRetiringConnsInTheCap(t *testing.T) {
+	cfg := baseConfig()
+	cfg.MaxConcurrentStreams = 100
+	cfg.MaxConnections = 2
+	p, nextID := newTestPool(t, cfg)
+	require.NoError(t, p.Start(2, false))
+	defer func() { p.Stop(); p.Wait() }()
+	conns := p.LoadConns()
+	for _, c := range conns {
+		for range 90 {
+			c.IncStreamCount()
+		}
+	}
+	// It lingers, carrying its streams, and is not a slot.
+	require.True(t, conns[1].Retire())
+	require.Equal(t, 1, p.slotsUsed())
+	before := nextID.Load()
+
+	p.TryScaleUp(conns[0])
+	waitForScaleUpToFinish(t, p)
+
+	assert.Greater(t, nextID.Load(), before, "the cap counts the one active conn, so there is room")
+}
+
+// A slow or failing dial leaves the new connection not ready while the ready
+// ones stay saturated, and PickConn keeps routing to those. Every call re-checks
+// whether to scale up; the connection still being established has to count, or
+// each call would dial another one until MaxConnections.
+func TestScaler_TryScaleUpDoesNotDialAgainWhileADialIsStillConnecting(t *testing.T) {
+	cfg := baseConfig()
+	cfg.MaxConcurrentStreams = 100 // threshold = 80
+	cfg.MaxConnections = 50
+	p, nextID := newTestPool(t, cfg)
+	require.NoError(t, p.Start(1, false))
+	defer func() { p.Stop(); p.Wait() }()
+	saturated := p.LoadConns()[0]
+	for range 90 {
+		saturated.IncStreamCount()
+	}
+	// Every dial from here on yields a connection that never becomes ready.
+	p.ReadyNow = func(*fakeConn) bool { return false }
+
+	// Each call sees the same saturated conn, as real traffic does while the
+	// dial is still connecting. Letting the worker finish between calls keeps
+	// the single-flight guard from hiding the problem.
+	for range 20 {
+		p.TryScaleUp(p.PickConn())
+		waitForScaleUpToFinish(t, p)
+	}
+
+	assert.EqualValues(t, 2, nextID.Load(), "one dial covers the excess; later calls wait for it")
+	assert.Len(t, p.LoadConns(), 2)
+
+	// Load that outgrows the connection being established needs another one.
+	for range 80 {
+		saturated.IncStreamCount()
+	}
+	p.TryScaleUp(p.PickConn())
+	waitForScaleUpToFinish(t, p)
+
+	assert.Len(t, p.LoadConns(), 3)
+}
+
+// waitForScaleUpToFinish blocks until no scale-up worker is running. TryScaleUp
+// claims the slot before it returns, so a zero slot means any worker it started
+// has finished.
+func waitForScaleUpToFinish(t *testing.T, p *Pool[*fakeConn]) {
+	t.Helper()
+	require.Eventually(t, func() bool { return atomic.LoadInt32(&p.isScaling) == 0 }, time.Second, 100*time.Microsecond)
+}
+
 func TestScaler_TryScaleUpAtMaxLogsOncePerSaturation(t *testing.T) {
 	const atMaxMsg = "grpc: cannot scale up connection pool; at max connections"
 
@@ -1465,7 +2249,7 @@ func TestScaler_EnsureAndFillNoPanicOnEmptyPool(t *testing.T) {
 			assert.NotPanics(t, p.ensureMinConnections)
 			assert.NotPanics(t, p.fillToMinConnections)
 			assert.NotPanics(t, func() { p.TryScaleUp(nil) })
-			assert.Empty(t, p.LoadConns(), "nothing to fill or drain on an empty pool")
+			assert.Len(t, p.LoadConns(), 1, "an empty pool is filled to one connection and not grown further")
 		})
 	}
 }
@@ -1710,4 +2494,35 @@ func TestScaler_ConcurrentScaleDownAndScaleUpRace(t *testing.T) {
 		p.Stop()
 		p.Wait() // also waits for any in-flight scale-up worker
 	}
+}
+
+func TestScaler_NilLoggerDoesNotPanicOnScaleDownAndCleanup(t *testing.T) {
+	cfg := baseConfig()
+	cfg.DynamicScalingEnabled = true
+	cfg.MinConnections = 1
+	cfg.MaxConnections = 4
+	cfg.IdleTimeout = 0
+
+	p := NewPool(context.Background(), func() Config { return cfg }, func(context.Context) (*fakeConn, error) {
+		return &fakeConn{}, nil
+	}, nil /* logger */, "peer-nil-logger", nil)
+	p.OnConnAdded = func(w *Wrapper[*fakeConn]) {
+		<-w.Context().Done()
+		_ = w.Conn.Close()
+		p.Remove(w)
+		close(w.StoppedC)
+		p.ConnDone()
+	}
+	require.NoError(t, p.Start(2, false))
+	defer func() {
+		p.Stop()
+		p.Wait()
+	}()
+
+	require.NotPanics(t, func() {
+		p.MaybeScaleDown()
+		p.CleanupIdleConns() // draining -> idle
+		p.CleanupIdleConns() // idle -> closing
+	})
+	require.Eventually(t, func() bool { return len(p.LoadConns()) == 1 }, 5*time.Second, time.Millisecond)
 }

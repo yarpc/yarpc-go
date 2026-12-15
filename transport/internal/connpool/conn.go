@@ -61,6 +61,10 @@ const (
 	// connection for closure via compare-and-swap. Terminal: no further
 	// transitions are valid.
 	StateClosing
+	// StateRetiring means the connection takes no new streams and is closed
+	// once its in-flight streams finish (e.g. after a GOAWAY). Unlike
+	// StateDraining it is never reactivated. Terminal.
+	StateRetiring
 )
 
 // Wrapper wraps a single pooled connection of type T with the bookkeeping a
@@ -81,6 +85,15 @@ type Wrapper[T Conn] struct {
 
 	streamCount int32 // accessed atomically
 	state       int32 // accessed atomically; holds a State
+	// ready is the transport's view of whether the connection can take a
+	// call. It starts true unless Pool.ReadyNow says otherwise.
+	ready atomic.Bool
+	// everReady distinguishes a connection that never connected (eligible for
+	// Pool.MarkFailed) from one that connected and may recover.
+	everReady atomic.Bool
+	// failed ensures MarkFailed counts a connection at most once.
+	failed atomic.Bool
+	used   atomic.Bool
 
 	createdAt      time.Time
 	lastIdleAtNano int64 // atomic unix nanos; set when transitioning to StateIdle
@@ -92,7 +105,7 @@ type Wrapper[T Conn] struct {
 
 func newWrapper[T Conn](parentCtx context.Context, conn T) *Wrapper[T] {
 	ctx, cancel := context.WithCancel(parentCtx)
-	return &Wrapper[T]{
+	w := &Wrapper[T]{
 		Conn:      conn,
 		ctx:       ctx,
 		cancel:    cancel,
@@ -100,6 +113,10 @@ func newWrapper[T Conn](parentCtx context.Context, conn T) *Wrapper[T] {
 		createdAt: time.Now(),
 		StoppedC:  make(chan struct{}),
 	}
+	// Pools without readiness tracking treat every connection as ready.
+	w.ready.Store(true)
+	w.everReady.Store(true)
+	return w
 }
 
 // Context returns a context derived from the Pool's context that is
@@ -116,12 +133,52 @@ func (w *Wrapper[T]) Cancel() { w.cancel() }
 func (w *Wrapper[T]) IncStreamCount() {
 	atomic.AddInt32(&w.streamCount, 1)
 	w.metrics.streamStarted()
+	if !w.used.Load() {
+		w.used.Store(true)
+	}
 }
 
-// DecStreamCount atomically decrements the in-flight request/stream count.
+// TryIncStreamCount claims a stream slot if the connection is active. On
+// success the caller must call DecStreamCount.
+//
+// The count is incremented before the state is read, and Retire writes the
+// state before reading the count, so at least one of them sees the other:
+// a retiring connection is never cancelled under a claimed stream.
+func (w *Wrapper[T]) TryIncStreamCount() bool {
+	atomic.AddInt32(&w.streamCount, 1)
+	if w.GetState() != StateActive {
+		if atomic.AddInt32(&w.streamCount, -1) == 0 {
+			w.cancelIfRetiringAndDrained()
+		}
+		return false
+	}
+	w.metrics.streamStarted()
+	if !w.used.Load() {
+		w.used.Store(true)
+	}
+	return true
+}
+
+// Used reports whether any stream has ever been started on the connection.
+func (w *Wrapper[T]) Used() bool { return w.used.Load() }
+
+// DecStreamCount atomically decrements the in-flight request/stream count,
+// cancelling a retiring connection when its last stream finishes.
 func (w *Wrapper[T]) DecStreamCount() {
-	atomic.AddInt32(&w.streamCount, -1)
+	n := atomic.AddInt32(&w.streamCount, -1)
 	w.metrics.streamFinished()
+	if n == 0 {
+		w.cancelIfRetiringAndDrained()
+	}
+}
+
+// cancelIfRetiringAndDrained cancels a retiring connection with no streams.
+// It re-reads the count rather than trusting the caller's decrement, since a
+// concurrent TryIncStreamCount may have claimed a stream in between.
+func (w *Wrapper[T]) cancelIfRetiringAndDrained() {
+	if w.GetState() == StateRetiring && atomic.LoadInt32(&w.streamCount) <= 0 {
+		w.Cancel()
+	}
 }
 
 // StreamCount returns the current in-flight request/stream count.
@@ -142,6 +199,51 @@ func (w *Wrapper[T]) TransitionState(from, to State) bool {
 // IsActive reports whether the connection is currently accepting new
 // streams/requests.
 func (w *Wrapper[T]) IsActive() bool { return w.GetState() == StateActive }
+
+// SetReady records the transport's view of whether the connection can take a
+// call, independent of its lifecycle state. To report a connection becoming
+// ready, prefer Pool.MarkReady, which also ends dial backoff and wakes waiters.
+func (w *Wrapper[T]) SetReady(ready bool) {
+	w.ready.Store(ready)
+	if ready {
+		w.everReady.Store(true)
+	}
+}
+
+// IsReady reports whether the connection can take a new call.
+func (w *Wrapper[T]) IsReady() bool { return w.ready.Load() }
+
+// EverReady reports whether the connection has ever been ready.
+func (w *Wrapper[T]) EverReady() bool { return w.everReady.Load() }
+
+// setInitialReady sets the ready state a connection is published with.
+func (w *Wrapper[T]) setInitialReady(ready bool) {
+	w.ready.Store(ready)
+	w.everReady.Store(ready)
+}
+
+// Retire stops the connection from taking new streams, permanently, and
+// cancels it once its in-flight streams finish. It reports false if the
+// connection was already retiring or closing.
+//
+// Prefer Pool.Retire for pooled connections, so the pool can replace it.
+func (w *Wrapper[T]) Retire() bool {
+	for {
+		s := w.GetState()
+		if s != StateActive && s != StateDraining && s != StateIdle {
+			return false
+		}
+		if w.TransitionState(s, StateRetiring) {
+			break
+		}
+	}
+	// State is written before the count is read; DecStreamCount does the
+	// reverse, so at least one of them observes zero and cancels.
+	if w.StreamCount() <= 0 {
+		w.Cancel()
+	}
+	return true
+}
 
 // setIdleNow records the current time as the idle start time.
 func (w *Wrapper[T]) setIdleNow() { atomic.StoreInt64(&w.lastIdleAtNano, time.Now().UnixNano()) }
