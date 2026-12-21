@@ -21,6 +21,7 @@
 package http
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -1158,6 +1159,7 @@ func TestInboundH2CShutdownWaitsForLatePreface(t *testing.T) {
 type manualPingH2CConn struct {
 	addr   string
 	conn   net.Conn
+	r      *bufio.Reader // what framer reads, so that a test can peek at frames
 	framer *http2.Framer
 	encBuf bytes.Buffer
 	enc    *hpack.Encoder
@@ -1177,7 +1179,8 @@ func dialManualPingH2CNoPreface(t *testing.T, addr string) *manualPingH2CConn {
 	t.Cleanup(func() { _ = conn.Close() })
 	require.NoError(t, conn.SetDeadline(time.Now().Add(10*testtime.Second)))
 
-	c := &manualPingH2CConn{addr: addr, conn: conn, framer: http2.NewFramer(conn, conn)}
+	c := &manualPingH2CConn{addr: addr, conn: conn, r: bufio.NewReader(conn)}
+	c.framer = http2.NewFramer(conn, c.r)
 	c.enc = hpack.NewEncoder(&c.encBuf)
 	c.framer.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
 	return c
