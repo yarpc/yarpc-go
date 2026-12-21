@@ -35,8 +35,10 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	intneth2 "go.uber.org/yarpc/internal/net/http2"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
+	"golang.org/x/net/http2/hpack"
 )
 
 // BenchmarkH2CConnectionReads compares the old h2c handler and persistent
@@ -67,7 +69,7 @@ func benchmarkH2CConnectionReads(b *testing.B, size int, parallel, buffered bool
 	})
 	var serverHandler http.Handler = h2c.NewHandler(handler, &http2.Server{})
 	if buffered {
-		serverHandler = newBufferedH2CHandler(handler, &http2.Server{})
+		serverHandler = newBufferedH2CHandler(handler, &http2.Server{}, nil)
 	}
 	server := httptest.NewUnstartedServer(serverHandler)
 	listener := &h2cCountingListener{Listener: server.Listener}
@@ -173,4 +175,232 @@ func (c *h2cCountingConn) Read(p []byte) (int, error) {
 func (c *h2cCountingConn) Write(p []byte) (int, error) {
 	c.listener.writes.Add(1)
 	return c.Conn.Write(p)
+}
+
+// BenchmarkH2CPriorKnowledge measures warm-connection h2c request throughput
+// through serveH2CPriorKnowledge, TrackedConn, and the HTTP/2 shutdown helper,
+// comparing idle close disabled vs enabled (with ConnState tracking).
+func BenchmarkH2CPriorKnowledge(b *testing.B) {
+	for _, size := range []int{1024, 32768} {
+		for _, parallel := range []bool{false, true} {
+			for _, idleClose := range []bool{false, true} {
+				b.Run(fmt.Sprintf("bytes=%d/parallel=%t/idleClose=%t", size, parallel, idleClose), func(b *testing.B) {
+					benchmarkH2CPriorKnowledge(b, size, parallel, idleClose)
+				})
+			}
+		}
+	}
+}
+
+func benchmarkH2CPriorKnowledge(b *testing.B, size int, parallel, idleClose bool) {
+	payload := bytes.Repeat([]byte("x"), size)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			b.Error(err)
+			return
+		}
+		if _, err := w.Write(payload); err != nil {
+			b.Error(err)
+		}
+	})
+
+	srv := &http.Server{}
+	h2s := &http2.Server{}
+	require.NoError(b, http2.ConfigureServer(srv, h2s))
+	var (
+		noIdleCloseH2S *http2.Server
+		helper         intneth2.ShutdownHelper
+	)
+	if idleClose {
+		srv.IdleTimeout = time.Minute
+		copied := *h2s
+		copied.IdleTimeout = xNetTimeoutValue
+		noIdleCloseH2S = &copied
+		srv.ConnState = h2cConnState
+		helper = intneth2.NewShutdownHelper(intneth2.IdleTimeout(time.Minute))
+	} else {
+		helper = intneth2.NewShutdownHelper()
+	}
+	srv.Handler = newBufferedH2CHandler(handler, h2s, noIdleCloseH2S)
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(b, err)
+	countingLn := &h2cCountingListener{Listener: rawLn}
+	ln := intneth2.WrapListener(countingLn, helper)
+	go func() { _ = srv.Serve(ln) }()
+	b.Cleanup(func() {
+		_ = srv.Close()
+		countingLn.closeConnections()
+	})
+
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http2.Transport{
+			AllowHTTP: true,
+			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+				var dialer net.Dialer
+				return dialer.DialContext(ctx, network, addr)
+			},
+		},
+	}
+	b.Cleanup(client.CloseIdleConnections)
+
+	url := "http://" + rawLn.Addr().String()
+	call := func() error {
+		response, err := client.Post(url, "application/octet-stream", bytes.NewReader(payload))
+		if err != nil {
+			return err
+		}
+		n, readErr := io.Copy(io.Discard, response.Body)
+		closeErr := response.Body.Close()
+		if readErr != nil {
+			return readErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		if n != int64(size) || response.StatusCode != http.StatusOK || response.ProtoMajor != 2 {
+			return fmt.Errorf("invalid response: bytes=%d status=%d proto=%s", n, response.StatusCode, response.Proto)
+		}
+		return nil
+	}
+	require.NoError(b, call()) // Warm up the connection before timing.
+	reads, writes := countingLn.reads.Load(), countingLn.writes.Load()
+	b.ReportAllocs()
+	b.SetBytes(int64(size))
+	b.ResetTimer()
+	if parallel {
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if err := call(); err != nil {
+					b.Error(err)
+					return
+				}
+			}
+		})
+	} else {
+		for i := 0; i < b.N; i++ {
+			require.NoError(b, call())
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(countingLn.reads.Load()-reads)/float64(b.N), "server-reads/op")
+	b.ReportMetric(float64(countingLn.writes.Load()-writes)/float64(b.N), "server-writes/op")
+	b.ReportMetric(float64(countingLn.connections.Load()), "conns")
+}
+
+// BenchmarkH2CIdleClose measures the full prior-knowledge h2c idle connection
+// closure path through serveH2CPriorKnowledge, TrackedConn, and the HTTP/2
+// shutdown helper (dial, single request, idle timeout, GOAWAY+PING/ACK,
+// second GOAWAY, close), comparing x/net's single-phase idle close
+// (idleClose=false) against the helper's two-phase idle close (idleClose=true).
+func BenchmarkH2CIdleClose(b *testing.B) {
+	for _, idleClose := range []bool{false, true} {
+		b.Run(fmt.Sprintf("idleClose=%t", idleClose), func(b *testing.B) {
+			benchmarkH2CIdleClose(b, idleClose)
+		})
+	}
+}
+
+func benchmarkH2CIdleClose(b *testing.B, idleClose bool) {
+	const benchIdleTimeout = time.Microsecond
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	srv := &http.Server{IdleTimeout: benchIdleTimeout}
+	h2s := &http2.Server{}
+	require.NoError(b, http2.ConfigureServer(srv, h2s))
+	var (
+		noIdleCloseH2S *http2.Server
+		helper         intneth2.ShutdownHelper
+	)
+	if idleClose {
+		copied := *h2s
+		copied.IdleTimeout = xNetTimeoutValue
+		noIdleCloseH2S = &copied
+		srv.ConnState = h2cConnState
+		helper = intneth2.NewShutdownHelper(intneth2.IdleTimeout(benchIdleTimeout))
+	} else {
+		helper = intneth2.NewShutdownHelper()
+	}
+	srv.Handler = newBufferedH2CHandler(handler, h2s, noIdleCloseH2S)
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(b, err)
+	ln := intneth2.WrapListener(rawLn, helper)
+	go func() { _ = srv.Serve(ln) }()
+	b.Cleanup(func() { _ = srv.Close() })
+
+	addr := rawLn.Addr().String()
+	var hdrBuf bytes.Buffer
+	enc := hpack.NewEncoder(&hdrBuf)
+	for _, f := range []hpack.HeaderField{
+		{Name: ":method", Value: "POST"},
+		{Name: ":scheme", Value: "http"},
+		{Name: ":authority", Value: addr},
+		{Name: ":path", Value: "/"},
+	} {
+		require.NoError(b, enc.WriteField(f))
+	}
+	hdrBlock := append([]byte(nil), hdrBuf.Bytes()...)
+
+	// Pre-encode the client preface, SETTINGS, and stream 1 HEADERS so the
+	// benchmark measures the server and wire handshake rather than HPACK setup.
+	var initReq bytes.Buffer
+	initReq.WriteString(http2.ClientPreface)
+	initFramer := http2.NewFramer(&initReq, nil)
+	require.NoError(b, initFramer.WriteSettings())
+	require.NoError(b, initFramer.WriteHeaders(http2.HeadersFrameParam{
+		StreamID:      1,
+		BlockFragment: hdrBlock,
+		EndStream:     true,
+		EndHeaders:    true,
+	}))
+	initBytes := initReq.Bytes()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := conn.Write(initBytes); err != nil {
+			_ = conn.Close()
+			b.Fatal(err)
+		}
+		fr := http2.NewFramer(conn, conn)
+		goAways := 0
+		for goAways < 2 {
+			f, err := fr.ReadFrame()
+			if err != nil {
+				_ = conn.Close()
+				b.Fatalf("read frame (goAways=%d): %v", goAways, err)
+			}
+			switch f := f.(type) {
+			case *http2.SettingsFrame:
+				if !f.IsAck() {
+					if err := fr.WriteSettingsAck(); err != nil {
+						_ = conn.Close()
+						b.Fatal(err)
+					}
+				}
+			case *http2.PingFrame:
+				if !f.IsAck() {
+					if err := fr.WritePing(true, f.Data); err != nil {
+						_ = conn.Close()
+						b.Fatal(err)
+					}
+				}
+			case *http2.GoAwayFrame:
+				goAways++
+			}
+		}
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetLinger(0) // avoid TIME_WAIT ephemeral port exhaustion across benchmark iterations
+		}
+		_ = conn.Close()
+	}
 }

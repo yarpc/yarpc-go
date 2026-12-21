@@ -26,6 +26,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // WrapListener wraps a [net.Listener] to support two-phase graceful shutdown
@@ -39,6 +40,11 @@ func WrapListener(l net.Listener, h ShutdownHelper) net.Listener {
 		return l
 	}
 	tl := newTrackingListener(l, h)
+	if gh, ok := h.(*gracefulShutdownHelper); ok {
+		tl.idleTimeout = gh.idleTimeout
+		tl.idleCloseTimeout = gh.idleCloseTimeout
+		tl.idleCounters = gh.idleCounters
+	}
 	if lt, ok := h.(listenerTracker); ok {
 		lt.trackListener(tl)
 	}
@@ -58,6 +64,10 @@ var _ net.Listener = (*TrackingListener)(nil)
 type TrackingListener struct {
 	listener net.Listener
 	helper   ShutdownHelper
+
+	idleTimeout      time.Duration // of the connections it accepts: closing once idle, if > 0
+	idleCloseTimeout time.Duration // caps closeIdle fallback wait after the first GOAWAY; <= 0 uses default
+	idleCounters     idleCounters  // count the idle closes of the connections it accepts
 
 	stopped    atomic.Bool   // listener closed by stopAccepting
 	closeOnce  sync.Once     // closes listener
@@ -96,7 +106,10 @@ func (tl *TrackingListener) Accept() (net.Conn, error) {
 		}
 		return nil, err
 	}
-	tc := newTrackedConn(conn, tl.getTrackerFunc())
+	tc := newTrackedConn(conn, tl.getTrackerFunc()).(*TrackedConn)
+	tc.idleTimeout = tl.idleTimeout
+	tc.idleCloseTimeout = tl.idleCloseTimeout
+	tc.idleCounters = tl.idleCounters
 	return tc, nil
 }
 

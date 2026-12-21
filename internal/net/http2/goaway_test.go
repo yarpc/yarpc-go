@@ -25,6 +25,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"net"
 	"testing"
 	"time"
 
@@ -183,35 +184,91 @@ func TestTrackedConnFrameRead(t *testing.T) {
 			want  uint32
 		}{
 			{"first stream", rawFrame(xhttp2.FrameHeaders, xhttp2.FlagHeadersEndHeaders, 1, []byte{0x82}), 1},
-			{"higher stream", rawFrame(xhttp2.FrameHeaders, 0, 5, []byte{0x82}), 5},
-			{"lower stream", rawFrame(xhttp2.FrameHeaders, 0, 3, []byte{0x82}), 5},
-			{"server stream", rawFrame(xhttp2.FrameHeaders, 0, 8, []byte{0x82}), 5},
+			{"higher stream", rawFrame(xhttp2.FrameHeaders, xhttp2.FlagHeadersEndHeaders, 5, []byte{0x82}), 5},
+			{"lower stream", rawFrame(xhttp2.FrameHeaders, xhttp2.FlagHeadersEndHeaders, 3, []byte{0x82}), 5},
+			{"server stream", rawFrame(xhttp2.FrameHeaders, xhttp2.FlagHeadersEndHeaders, 8, []byte{0x82}), 5},
 			{"not HEADERS", rawFrame(xhttp2.FrameData, 0, 9, []byte("hello")), 5},
 			{"PRIORITY", rawFrame(xhttp2.FramePriority, 0, 11, make([]byte, 5)), 5},
-			{"reserved bit", rawFrame(xhttp2.FrameHeaders, 0, 1<<31|7, []byte{0x82}), 7},
-			{"max stream", rawFrame(xhttp2.FrameHeaders, 0, maxStreamID, nil), maxStreamID},
+			{"reserved bit", rawFrame(xhttp2.FrameHeaders, xhttp2.FlagHeadersEndHeaders, 1<<31|7, []byte{0x82}), 7},
+			{"max stream", rawFrame(xhttp2.FrameHeaders, xhttp2.FlagHeadersEndHeaders, maxStreamID, nil), maxStreamID},
 		}
 		for _, step := range steps {
-			s.scan(step.frame, tc.frameRead)
+			s.scanWith(step.frame, tc.frameRead, tc.headerBlockRead, nil)
 			assert.Equal(t, step.want, tc.lastStreamID, step.desc)
 		}
+	})
+
+	t.Run("incomplete HEADERS does not advance last stream ID", func(t *testing.T) {
+		readChunk := func(t *testing.T, tc *TrackedConn, conn *fakeConn, chunk []byte) {
+			t.Helper()
+			conn.reads = append(conn.reads, chunk)
+			buf := make([]byte, max(len(chunk), 64))
+			for len(conn.reads) > 0 {
+				_, err := tc.Read(buf)
+				require.NoError(t, err)
+			}
+		}
+
+		t.Run("partial HEADERS payload", func(t *testing.T) {
+			tc, conn := newTrackedFakeConn(t, &recordingHelper{}, headersFrame(1))
+			require.Equal(t, uint32(1), lastStreamID(tc))
+
+			h3 := rawFrame(xhttp2.FrameHeaders, xhttp2.FlagHeadersEndHeaders, 3, []byte{0x82, 0x86, 0x84, 0x41})
+			readChunk(t, tc, conn, h3[:frameHeaderLen+1])
+			assert.Equal(t, uint32(1), lastStreamID(tc), "must not advance before HEADERS payload is complete")
+
+			readChunk(t, tc, conn, h3[frameHeaderLen+1:])
+			assert.Equal(t, uint32(3), lastStreamID(tc), "must advance once HEADERS payload completes")
+		})
+
+		t.Run("HEADERS without END_HEADERS", func(t *testing.T) {
+			tc, conn := newTrackedFakeConn(t, &recordingHelper{})
+			require.Zero(t, lastStreamID(tc))
+
+			h1 := rawFrame(xhttp2.FrameHeaders, 0, 1, []byte{0x82})
+			readChunk(t, tc, conn, h1)
+			assert.Zero(t, lastStreamID(tc), "must not advance without END_HEADERS")
+
+			c1 := rawFrame(xhttp2.FrameContinuation, 0, 1, []byte{0x86})
+			readChunk(t, tc, conn, c1)
+			assert.Zero(t, lastStreamID(tc), "must not advance on CONTINUATION without END_HEADERS")
+
+			c2 := rawFrame(xhttp2.FrameContinuation, xhttp2.FlagContinuationEndHeaders, 1, []byte{0x84, 0x41})
+			readChunk(t, tc, conn, c2[:frameHeaderLen+1])
+			assert.Zero(t, lastStreamID(tc), "must not advance before final CONTINUATION payload completes")
+
+			readChunk(t, tc, conn, c2[frameHeaderLen+1:])
+			assert.Equal(t, uint32(1), lastStreamID(tc), "must advance once header block completes")
+		})
+
+		t.Run("interrupted header block", func(t *testing.T) {
+			tc, conn := newTrackedFakeConn(t, &recordingHelper{}, headersFrame(1))
+			require.Equal(t, uint32(1), lastStreamID(tc))
+
+			readChunk(t, tc, conn, rawFrame(xhttp2.FrameHeaders, 0, 3, []byte{0x82}))
+			readChunk(t, tc, conn, rawFrame(xhttp2.FramePing, 0, 0, make([]byte, 8)))
+			assert.Equal(t, uint32(1), lastStreamID(tc), "must not advance on protocol-error frame inside header block")
+		})
 	})
 
 	t.Run("PING ACK", func(t *testing.T) {
 		otherData := []byte("12345678")
 		tests := []struct {
-			desc  string
-			frame []byte
-			acked bool
+			desc         string
+			frame        []byte
+			shuttingDown bool
+			acked        bool
 		}{
-			{"PING", rawFrame(xhttp2.FramePing, 0, 0, pingData[:]), false},
-			{"ACK of another PING", rawFrame(xhttp2.FramePing, xhttp2.FlagPingAck, 0, otherData), false},
-			{"ACK header only", rawFrame(xhttp2.FramePing, xhttp2.FlagPingAck, 0, pingData[:])[:frameHeaderLen], false},
-			{"ACK", rawFrame(xhttp2.FramePing, xhttp2.FlagPingAck, 0, pingData[:]), true},
+			{"PING", rawFrame(xhttp2.FramePing, 0, 0, pingData[:]), true, false},
+			{"ACK of another PING", rawFrame(xhttp2.FramePing, xhttp2.FlagPingAck, 0, otherData), true, false},
+			{"ACK header only", rawFrame(xhttp2.FramePing, xhttp2.FlagPingAck, 0, pingData[:])[:frameHeaderLen], true, false},
+			{"unsolicited ACK before shutdown", rawFrame(xhttp2.FramePing, xhttp2.FlagPingAck, 0, pingData[:]), false, false},
+			{"ACK", rawFrame(xhttp2.FramePing, xhttp2.FlagPingAck, 0, pingData[:]), true, true},
 		}
 		for _, tt := range tests {
 			t.Run(tt.desc, func(t *testing.T) {
 				tc := newTestConn(&stubConn{})
+				tc.shuttingDown.Store(tt.shuttingDown)
 				tc.frameRead(0, tt.frame)
 				assert.Equal(t, tt.acked, tc.ackRead)
 				assert.False(t, isClosed(tc.pingAcked), "must only signal the PING ACK on the next Read")
@@ -226,6 +283,7 @@ func TestTrackedConnFrameRead(t *testing.T) {
 
 	t.Run("repeated PING ACK", func(t *testing.T) {
 		tc := newTestConn(&stubConn{})
+		tc.shuttingDown.Store(true)
 		ack := rawFrame(xhttp2.FramePing, xhttp2.FlagPingAck, 0, pingData[:])
 
 		var s frameScanner
@@ -353,21 +411,64 @@ func TestTrackedConnGoAwayFramesLocked(t *testing.T) {
 func TestTrackedConnDrain(t *testing.T) {
 	t.Run("PING acknowledged", func(t *testing.T) {
 		tc, conn := newTrackedFakeConn(t, &recordingHelper{}, headersFrame(3))
+		drained := make(chan (<-chan struct{}), 1)
+		go func() { drained <- tc.drain() }()
+		require.Eventually(t, tc.firstFlushed.Load, time.Second, time.Millisecond)
 		close(tc.pingAcked)
 
-		tc.drain()
-		assert.Equal(t, append(firstGoAway(), goAwayFrame(3)...), conn.written.Bytes())
+		<-<-drained
+		assert.Equal(t, firstGoAway(), conn.written.Bytes(),
+			"drain must let the HTTP/2 server write the second GOAWAY via injected client GOAWAY")
+		assert.Equal(t, injectWanted, tc.idle.inject.Load(), "must request client GOAWAY injection")
+		assert.True(t, tc.waking.Load(), "must wake the reader to inject client GOAWAY")
+	})
+
+	t.Run("PING acknowledged before the first GOAWAY is written", func(t *testing.T) {
+		tc, conn := newTrackedFakeConnNoPreface(t, &recordingHelper{}, headersFrame(3))
+		close(tc.pingAcked)
+
+		start := time.Now()
+		written := tc.drain()
+		assert.Less(t, time.Since(start), pingAckTimeout, "must not wait for the first GOAWAY to be written")
+		assert.Equal(t, injectWanted, tc.idle.inject.Load(), "must request client GOAWAY injection")
+		require.NoError(t, tc.Close())
+		<-written
+		assert.Empty(t, conn.written.Bytes(), "the first GOAWAY must wait for the server preface")
+	})
+
+	t.Run("already injected", func(t *testing.T) {
+		tc, conn := newTrackedFakeConn(t, &recordingHelper{}, headersFrame(3))
+		tc.markInjected()
+		tc.deliverInjected()
+
+		start := time.Now()
+		<-tc.drain()
+		assert.Less(t, time.Since(start), pingAckTimeout, "must return immediately once already injected")
+		assert.Empty(t, conn.written.Bytes(), "the HTTP/2 server already shuts the connection down")
 	})
 
 	t.Run("closed", func(t *testing.T) {
 		tc, conn := newTrackedFakeConn(t, &recordingHelper{}, headersFrame(3))
 		require.NoError(t, tc.Close())
+
+		start := time.Now()
+		<-tc.drain()
+		assert.Less(t, time.Since(start), pingAckTimeout, "must not wait for a PING ACK once closed")
+		assert.Empty(t, conn.written.Bytes(), "must not write once closed")
+	})
+
+	t.Run("second GOAWAY already written", func(t *testing.T) {
+		tc, conn := newTrackedFakeConn(t, &recordingHelper{}, headersFrame(3))
+		_, err := tc.Write(goAwayFrame(1))
+		require.NoError(t, err)
+		require.Equal(t, append(firstGoAway(), goAwayFrame(1)...), conn.written.Bytes())
 		conn.written.Reset()
 
 		start := time.Now()
-		tc.drain()
-		assert.Less(t, time.Since(start), pingAckTimeout, "must not wait for a PING ACK once closed")
-		assert.Equal(t, firstGoAway(), conn.written.Bytes(), "must not write the second GOAWAY once closed")
+		<-tc.drain()
+		assert.Less(t, time.Since(start), pingAckTimeout, "the server's GOAWAY must end the first phase")
+		assert.Empty(t, conn.written.Bytes(), "must not write any GOAWAY again")
+		assert.Equal(t, injectNone, tc.idle.inject.Load(), "must not inject a client GOAWAY")
 	})
 
 	t.Run("write error", func(t *testing.T) {
@@ -375,9 +476,188 @@ func TestTrackedConnDrain(t *testing.T) {
 		conn.failWrite = 1
 
 		start := time.Now()
-		tc.drain()
+		<-tc.drain()
 		assert.Less(t, time.Since(start), pingAckTimeout, "must not wait for a PING ACK")
 		assert.Equal(t, 1, conn.writes, "must give up on error")
 		assert.Equal(t, goAwayFirst, tc.goAway, "must not write the first GOAWAY again")
+	})
+
+	for _, tt := range []struct {
+		desc      string
+		end       func(*testing.T, *TrackedConn)
+		wantWrite []byte
+	}{
+		{
+			desc:      "injected",
+			end:       func(_ *testing.T, tc *TrackedConn) { tc.deliverInjected() },
+			wantWrite: firstGoAway(),
+		},
+		{
+			desc:      "closed",
+			end:       func(t *testing.T, tc *TrackedConn) { require.NoError(t, tc.Close()) },
+			wantWrite: []byte{},
+		},
+	} {
+		t.Run(tt.desc+" while the first GOAWAY waits for a write", func(t *testing.T) {
+			tc, conn := newTrackedFakeConn(t, &recordingHelper{}, headersFrame(3))
+			tc.wmu.Lock()
+			drained := make(chan (<-chan struct{}), 1)
+			go func() { drained <- tc.drain() }()
+			assert.Never(t, func() bool { return len(drained) > 0 }, 50*time.Millisecond, time.Millisecond,
+				"must wait for the first GOAWAY")
+
+			tt.end(t, tc)
+			var written <-chan struct{}
+			select {
+			case written = <-drained:
+			case <-time.After(pingAckTimeout / 2):
+				t.Fatal("must end the first phase right away")
+			}
+			assert.False(t, isClosed(written), "must not be done while the first GOAWAY waits")
+			assert.Equal(t, injectNone, tc.idle.inject.Load(), "must not inject a client GOAWAY")
+
+			tc.wmu.Unlock()
+			<-written
+			assert.Equal(t, tt.wantWrite, conn.written.Bytes())
+		})
+	}
+
+	t.Run("PING ACK wait starts once the first GOAWAY is written", func(t *testing.T) {
+		t.Parallel()
+		tc, conn := newTrackedFakeConn(t, &recordingHelper{})
+		data := rawFrame(xhttp2.FrameData, 0, 1, []byte("hello"))
+		_, err := tc.Write(data[:len(data)-1])
+		require.NoError(t, err)
+
+		drained := make(chan time.Time, 1)
+		go func() {
+			tc.drain()
+			drained <- time.Now()
+		}()
+		require.Eventually(t, func() bool {
+			tc.wmu.Lock()
+			defer tc.wmu.Unlock()
+			return len(tc.pending) > 0
+		}, time.Second, time.Millisecond, "must queue the first GOAWAY within a frame")
+		<-time.After(pingAckTimeout / 2)
+
+		beforeWritten := time.Now()
+		_, err = tc.Write(data[len(data)-1:])
+		require.NoError(t, err)
+		require.True(t, tc.firstFlushed.Load(), "must write the first GOAWAY at the frame boundary")
+
+		select {
+		case drainedAt := <-drained:
+			assert.GreaterOrEqual(t, drainedAt.Sub(beforeWritten), pingAckTimeout,
+				"the client must have pingAckTimeout to acknowledge the PING once written")
+		case <-time.After(2 * pingAckTimeout):
+			t.Fatal("drain must return once the PING ACK timed out")
+		}
+		assert.Equal(t, append(data, firstGoAway()...), conn.written.Bytes())
+		assert.Equal(t, injectWanted, tc.idle.inject.Load(), "must request client GOAWAY injection")
+	})
+
+	t.Run("blocked advance bounds drain to pingAckTimeout", func(t *testing.T) {
+		t.Parallel()
+		server, client := net.Pipe()
+		tc := newTrackedConn(server, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+		t.Cleanup(func() {
+			_ = tc.Close()
+			_ = client.Close()
+		})
+
+		go func() {
+			_, _ = client.Write(append([]byte(xhttp2.ClientPreface), settingsFrame()...))
+		}()
+		_, err := tc.Read(make([]byte, 128))
+		require.NoError(t, err)
+		require.True(t, tc.tracked.Load())
+
+		settingsRead := make(chan struct{})
+		go func() {
+			defer close(settingsRead)
+			_, _ = io.ReadFull(client, make([]byte, len(settingsFrame())))
+		}()
+		_, err = tc.Write(settingsFrame())
+		require.NoError(t, err)
+		<-settingsRead
+
+		// Peer stops reading from client, so advance(goAwayFirst) blocks in conn.Write.
+		done := make(chan (<-chan struct{}), 1)
+		start := time.Now()
+		go func() { done <- tc.drain() }()
+		select {
+		case written := <-done:
+			assert.Less(t, time.Since(start), pingAckTimeout+500*time.Millisecond,
+				"drain must not block indefinitely when advance(goAwayFirst) blocks in conn.Write")
+			assert.Equal(t, injectWanted, tc.idle.inject.Load())
+			assert.True(t, tc.waking.Load())
+			assert.False(t, isClosed(written), "the first GOAWAY write must still be blocked")
+			require.NoError(t, tc.Close())
+			<-written
+		case <-time.After(pingAckTimeout + 750*time.Millisecond):
+			t.Fatal("drain hung past pingAckTimeout while advance(goAwayFirst) was blocked in conn.Write")
+		}
+	})
+
+	t.Run("blocked wmu behind stalled Write bounds drain to pingAckTimeout", func(t *testing.T) {
+		t.Parallel()
+		server, client := net.Pipe()
+		tc := newTrackedConn(server, (&recordingHelper{}).TrackConnection).(*TrackedConn)
+		t.Cleanup(func() {
+			_ = tc.Close()
+			_ = client.Close()
+		})
+
+		go func() {
+			_, _ = client.Write(append([]byte(xhttp2.ClientPreface), settingsFrame()...))
+		}()
+		_, err := tc.Read(make([]byte, 128))
+		require.NoError(t, err)
+		require.True(t, tc.tracked.Load())
+
+		settingsRead := make(chan struct{})
+		go func() {
+			defer close(settingsRead)
+			_, _ = io.ReadFull(client, make([]byte, len(settingsFrame())))
+		}()
+		_, err = tc.Write(settingsFrame())
+		require.NoError(t, err)
+		<-settingsRead
+
+		// Hold tc.wmu inside a stalled Write to the unread pipe.
+		writeStarted := make(chan struct{})
+		writeDone := make(chan struct{})
+		go func() {
+			defer close(writeDone)
+			close(writeStarted)
+			_, _ = tc.Write(rawFrame(xhttp2.FrameData, 0, 1, []byte("blocked")))
+		}()
+		<-writeStarted
+		require.Eventually(t, func() bool {
+			if tc.wmu.TryLock() {
+				tc.wmu.Unlock()
+				return false
+			}
+			return true
+		}, time.Second, time.Millisecond)
+
+		done := make(chan (<-chan struct{}), 1)
+		start := time.Now()
+		go func() { done <- tc.drain() }()
+		var written <-chan struct{}
+		select {
+		case written = <-done:
+			assert.Less(t, time.Since(start), pingAckTimeout+500*time.Millisecond,
+				"drain must not block indefinitely waiting on tc.wmu")
+			assert.Equal(t, injectWanted, tc.idle.inject.Load())
+			assert.True(t, tc.waking.Load())
+		case <-time.After(pingAckTimeout + 750*time.Millisecond):
+			t.Fatal("drain hung past pingAckTimeout while waiting on tc.wmu")
+		}
+
+		require.NoError(t, tc.Close())
+		<-writeDone
+		<-written
 	})
 }

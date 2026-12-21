@@ -26,6 +26,9 @@ import (
 	"context"
 	"net"
 	"sync"
+	"time"
+
+	"go.uber.org/net/metrics"
 )
 
 // ShutdownHelper is an interface that provides a shutdown callback intended
@@ -62,9 +65,59 @@ func NewNoopShutdownHelper() ShutdownHelper {
 	return &noopHelper{}
 }
 
+// ShutdownHelperOption customizes the [ShutdownHelper] that NewShutdownHelper
+// creates.
+type ShutdownHelperOption func(*gracefulShutdownHelper)
+
+// IdleTimeout makes the connections that the helper tracks close gracefully
+// once idle for d, if d > 0, with two GOAWAY frames, rather than with the
+// single GOAWAY of the HTTP/2 server: see [TrackedConn.ConnState], which the
+// HTTP/2 server must then call, and closing idle connections it must leave to
+// the helper.
+func IdleTimeout(d time.Duration) ShutdownHelperOption {
+	return func(h *gracefulShutdownHelper) {
+		h.idleTimeout = d
+	}
+}
+
+// IdleCloseTimeout bounds how long an idle-closing connection waits to hand
+// off graceful shutdown to the HTTP/2 server (including writing the first
+// GOAWAY and waiting for the PING ACK or a frame boundary). Once d elapses
+// without a handoff (for example, the client stalls inside a single frame,
+// streams a single large frame slower than d without acknowledging the PING,
+// or stops reading so the socket writer blocks), the helper stops reading,
+// makes a best-effort time-bounded write of any owed GOAWAY frames, and
+// closes the connection even if a stream is still open. In a hard close, the
+// final GOAWAY may not reach a peer that has stopped reading. Below 1 second,
+// it hard-closes a connection whose client does not acknowledge the PING
+// before it falls back to injecting the GOAWAY at the next frame boundary.
+// It does not apply once the helper begins shutting down, unless the
+// connection was closing once idle already. Non-positive values use the
+// default of 5 seconds.
+func IdleCloseTimeout(d time.Duration) ShutdownHelperOption {
+	return func(h *gracefulShutdownHelper) {
+		h.idleCloseTimeout = d
+	}
+}
+
+// IdleCloseCounters makes the helper count the connections that start
+// closing once idle in closes, and those of them that it then hard-closes,
+// as IdleCloseTimeout describes, in hardCloses. Then it shows when
+// connections stop closing once idle, as when the HTTP/2 server stops
+// reporting their state. Nil counters count nothing.
+func IdleCloseCounters(closes, hardCloses *metrics.Counter) ShutdownHelperOption {
+	return func(h *gracefulShutdownHelper) {
+		h.idleCounters = idleCounters{closes: closes, hardCloses: hardCloses}
+	}
+}
+
 // NewShutdownHelper creates an HTTP/2 server shutdown helper.
-func NewShutdownHelper() ShutdownHelper {
-	return newGracefulShutdownHelper()
+func NewShutdownHelper(opts ...ShutdownHelperOption) ShutdownHelper {
+	h := newGracefulShutdownHelper()
+	for _, opt := range opts {
+		opt(h)
+	}
+	return h
 }
 
 var (
@@ -110,6 +163,10 @@ var _ listenerTracker = (*gracefulShutdownHelper)(nil)
 // down every tracked HTTP/2 connection gracefully, with two GOAWAY frames,
 // on server shutdown. Each [TrackedConn] runs its own shutdown.
 type gracefulShutdownHelper struct {
+	idleTimeout      time.Duration // set on creation, for connections to use: see IdleTimeout
+	idleCloseTimeout time.Duration // set on creation, for connections to use: see IdleCloseTimeout
+	idleCounters     idleCounters  // set on creation, for connections to use: see IdleCloseCounters
+
 	mu        sync.Mutex
 	conns     map[*TrackedConn]struct{}
 	listeners []*TrackingListener
@@ -174,11 +231,13 @@ func (h *gracefulShutdownHelper) shutdownLocked(tc *TrackedConn) {
 	}
 	go func() {
 		defer h.wg.Done()
-		tc.drain()
+		written := tc.drain()
 		if waited {
 			h.firstPhaseOver()
 		}
 		<-tc.done()
+		// Closing tc ends any write of the first GOAWAY still in progress.
+		<-written
 	}()
 }
 
@@ -233,10 +292,11 @@ func (h *gracefulShutdownHelper) ShutdownCallback() {
 // IsShutdownReady implements the [ShutdownHelper] interface for [gracefulShutdownHelper].
 // Once BeginShutdown was invoked, it blocks until the first phase is over on
 // every connection shutting down: the client acknowledged the PING sent with
-// the first GOAWAY, or did not in time, or the connection closed. That
-// includes connections accepted before the listeners closed, that only send
-// their preface while it waits: there are finitely many. It returns false if
-// ctx ends first.
+// the first GOAWAY, or did not in time, or the connection closed: at most
+// twice pingAckTimeout per connection, all in parallel (see
+// [TrackedConn.drain]). That includes connections accepted before the
+// listeners closed, that only send their preface while it waits: there are
+// finitely many. It returns false if ctx ends first.
 func (h *gracefulShutdownHelper) IsShutdownReady(ctx context.Context) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
