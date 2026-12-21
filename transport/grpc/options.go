@@ -356,11 +356,76 @@ func WithGlobalLiveConnectionPoolProvider(p LiveConnectionPoolProvider) Transpor
 // outbound is Kit.OutboundKey() (the yarpc.outbounds map key). yaml is the
 // outbound's clientConnectionPool block, or nil if omitted.
 //
-// Programmatic NewDialer does not call f. This is the only outbound-specific
-// live-hook API; there is no separate DialOption.
+// Programmatic NewDialer does not call f. There is no separate DialOption for
+// an outbound's live hook.
+//
+// WithOutboundLiveConnectionPoolSnapshotProvider is the same hook for a
+// provider that also says which publication its config came from. Both
+// options set the same hook, so the one given last is used.
 func WithOutboundLiveConnectionPoolProvider(f func(outbound string, yaml *ClientConnectionPoolConfig) LiveConnectionPoolProvider) TransportOption {
 	return func(transportOptions *transportOptions) {
 		transportOptions.outboundPoolFactory = f
+		transportOptions.outboundPoolSnapshotFactory = nil
+	}
+}
+
+// LivePoolSourceObjectConfig is the LivePoolSnapshot.Source of a config that a
+// service takes from Object Config. It is the only source whose rejected
+// configs conn_pool_live_config_issues_total counts.
+const LivePoolSourceObjectConfig = "objectconfig"
+
+// LivePoolSnapshot is a live pool config together with where it came from. A
+// LiveConnectionPoolSnapshotProvider returns it so that the transport can tell
+// a published config that it had to ignore from every other kind of config,
+// and report it once.
+type LivePoolSnapshot struct {
+	// Config is the live overlay, with the meaning that
+	// LiveConnectionPoolProvider gives its return value.
+	Config ClientConnectionPoolConfig
+
+	// Source names the config source that published Config. Only
+	// LivePoolSourceObjectConfig is reported on; leave it empty for any other.
+	Source string
+
+	// Generation identifies the publication. The source increases it every
+	// time it publishes a different config, and the transport compares it only
+	// with generations it has seen itself, so it need not be globally unique.
+	// Zero means unknown: the config is applied, but never reported on.
+	Generation uint64
+
+	// FileRevision is free-form text that names the publication in logs, such
+	// as a file version. It is never a metric tag.
+	FileRevision string
+}
+
+// LiveConnectionPoolSnapshotProvider is a LiveConnectionPoolProvider that also
+// returns where each config came from, so that an invalid one can be counted
+// (see LivePoolSnapshot). Everything else about how the config is used is the
+// same: zero fields keep the startup value, an invalid resolved config is
+// ignored and the last valid one kept. It must be safe for concurrent calls
+// from the RPC and monitor paths, and should read an immutable value, so that
+// the config and its generation always go together.
+//
+// A transport that applies a snapshot it finds invalid adds one to
+// conn_pool_live_config_issues_total for each peer that does so, the first
+// time that peer sees that Generation. The counter has the usual component,
+// service and transport tags and the constant tags source=objectconfig and
+// outcome=rejected. Nothing else about how the config is applied changes.
+type LiveConnectionPoolSnapshotProvider func() LivePoolSnapshot
+
+// WithOutboundLiveConnectionPoolSnapshotProvider installs the per-outbound live
+// hook for YAML-built gRPC outbounds, like
+// WithOutboundLiveConnectionPoolProvider, for a provider that returns a
+// LivePoolSnapshot. f is called once when building each outbound, and the
+// provider it returns replaces the global hook for those peers. Return nil to
+// keep the global hook for that outbound.
+//
+// This option and WithOutboundLiveConnectionPoolProvider set the same hook;
+// the one given last is used.
+func WithOutboundLiveConnectionPoolSnapshotProvider(f func(outbound string, yaml *ClientConnectionPoolConfig) LiveConnectionPoolSnapshotProvider) TransportOption {
+	return func(transportOptions *transportOptions) {
+		transportOptions.outboundPoolSnapshotFactory = f
+		transportOptions.outboundPoolFactory = nil
 	}
 }
 
@@ -499,6 +564,16 @@ func OutboundConnectionPool(cfg ClientConnectionPoolConfig) DialOption {
 func outboundLiveProvider(p LiveConnectionPoolProvider) DialOption {
 	return func(dialOptions *dialOptions) {
 		dialOptions.poolConfigProvider = p
+		dialOptions.poolSnapshotProvider = nil
+	}
+}
+
+// outboundLiveSnapshotProvider is outboundLiveProvider for a snapshot
+// provider. A Dialer has one live provider, so it replaces a plain one.
+func outboundLiveSnapshotProvider(p LiveConnectionPoolSnapshotProvider) DialOption {
+	return func(dialOptions *dialOptions) {
+		dialOptions.poolSnapshotProvider = p
+		dialOptions.poolConfigProvider = nil
 	}
 }
 
@@ -532,6 +607,10 @@ type transportOptions struct {
 	clientConnPoolDynamicScalingEnabled  bool
 	poolConfigProvider                   LiveConnectionPoolProvider
 	outboundPoolFactory                  func(outbound string, yaml *ClientConnectionPoolConfig) LiveConnectionPoolProvider
+	// outboundPoolSnapshotFactory is outboundPoolFactory for snapshot
+	// providers. At most one of the two is set; see
+	// WithOutboundLiveConnectionPoolSnapshotProvider.
+	outboundPoolSnapshotFactory func(outbound string, yaml *ClientConnectionPoolConfig) LiveConnectionPoolSnapshotProvider
 }
 
 func newTransportOptions(options []TransportOption) *transportOptions {
@@ -626,6 +705,11 @@ type dialOptions struct {
 	// through this Dialer. YAML outbounds get this from
 	// WithOutboundLiveConnectionPoolProvider.
 	poolConfigProvider LiveConnectionPoolProvider
+
+	// poolSnapshotProvider is poolConfigProvider for a snapshot provider, from
+	// WithOutboundLiveConnectionPoolSnapshotProvider. At most one of the two
+	// is set.
+	poolSnapshotProvider LiveConnectionPoolSnapshotProvider
 }
 
 func (d *dialOptions) grpcOptions(t *Transport) []grpc.DialOption {

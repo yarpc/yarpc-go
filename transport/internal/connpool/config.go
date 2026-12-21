@@ -167,6 +167,14 @@ type ConfigResolver struct {
 	// streak: Get runs on every RPC scale-up check and monitor tick, so
 	// logging each time would flood.
 	invalidWarned atomic.Bool
+
+	// snapshot, when set, is used instead of provider. It returns the same
+	// kind of overlay together with the publication it came from, which
+	// rejections counts. See NewSnapshotConfigResolver. They come after the
+	// fields above so that adding them does not move what a plain provider
+	// reads on every call.
+	snapshot   func() Snapshot
+	rejections *RejectionObserver
 }
 
 // NewConfigResolver creates a ConfigResolver. provider may be nil, in which case Get
@@ -184,6 +192,18 @@ func NewConfigResolver(startup Config, provider func() Override, logger *zap.Log
 	return l
 }
 
+// NewSnapshotConfigResolver is NewConfigResolver for a provider that says which
+// publication each overlay came from. The overlay is resolved exactly as a
+// plain provider's is; additionally rejections is told, once per call, which
+// publication was applied or refused. rejections may be nil, and provider may
+// be nil, in which case Get always returns startup.
+func NewSnapshotConfigResolver(startup Config, provider func() Snapshot, rejections *RejectionObserver, logger *zap.Logger, logPrefix, id string) *ConfigResolver {
+	l := NewConfigResolver(startup, nil, logger, logPrefix, id)
+	l.snapshot = provider
+	l.rejections = rejections
+	return l
+}
+
 // Startup returns the startup snapshot, before any live overlay.
 func (l *ConfigResolver) Startup() Config { return l.startup }
 
@@ -191,7 +211,7 @@ func (l *ConfigResolver) Startup() Config { return l.startup }
 // needs its scaling monitor even when scaling is off at startup, because the
 // provider may turn it on later (or turn it off, in which case the monitor
 // winds extra connections down).
-func (l *ConfigResolver) HasProvider() bool { return l.provider != nil }
+func (l *ConfigResolver) HasProvider() bool { return l.provider != nil || l.snapshot != nil }
 
 // Get returns the current Config: the startup snapshot overlaid by the live
 // provider, or the last valid snapshot if the overlay is invalid. Safe for
@@ -202,6 +222,9 @@ func (l *ConfigResolver) HasProvider() bool { return l.provider != nil }
 // the same overlay as the last valid call.
 func (l *ConfigResolver) Get() Config {
 	if l.provider == nil {
+		if l.snapshot != nil {
+			return l.getSnapshot()
+		}
 		return l.startup
 	}
 	overlay := l.provider()
@@ -217,14 +240,41 @@ func (l *ConfigResolver) Get() Config {
 		}
 		return last.cfg
 	}
+	cfg, _ := l.resolve(overlay, last, "")
+	return cfg
+}
+
+// getSnapshot is Get for a snapshot provider: the same resolution, plus a
+// report of what became of the publication to the rejection observer. It is
+// kept apart from Get so that a plain provider does none of this work.
+func (l *ConfigResolver) getSnapshot() Config {
+	snap := l.snapshot()
+	last := l.last.Load()
+	if last.overlay.equal(snap.Override) {
+		// A new publication of values already in force is accepted as it
+		// stands, without validating it again.
+		l.rejections.Observe(snap.Source, snap.Generation, false)
+		if l.invalidWarned.Load() {
+			l.invalidWarned.Store(false)
+		}
+		return last.cfg
+	}
+	cfg, ok := l.resolve(snap.Override, last, snap.Revision)
+	l.rejections.Observe(snap.Source, snap.Generation, !ok)
+	return cfg
+}
+
+// resolve applies an overlay that differs from the last valid one. It returns
+// the Config to use and whether the overlay was accepted: an invalid overlay
+// is dropped and last's Config kept. revision says which publication the
+// overlay came from, when the provider knows, and is only logged.
+func (l *ConfigResolver) resolve(overlay Override, last *resolvedConfig, revision string) (Config, bool) {
 	next := l.startup.Apply(&overlay)
 	if err := next.Validate(); err != nil {
 		if l.logger != nil && l.invalidWarned.CompareAndSwap(false, true) {
-			l.logger.Warn(l.logPrefix+": ignoring invalid live connection pool config",
-				zap.String("peer", l.id),
-				zap.Error(err))
+			l.warnInvalid(revision, err)
 		}
-		return last.cfg
+		return last.cfg, false
 	}
 	l.invalidWarned.Store(false)
 	// Keep a copy of the flag's value: a provider may hand out the same pointer
@@ -236,7 +286,17 @@ func (l *ConfigResolver) Get() Config {
 		cached.DynamicScalingEnabled = &v
 	}
 	l.last.Store(&resolvedConfig{overlay: cached, cfg: next})
-	return next
+	return next, true
+}
+
+// warnInvalid logs the invalid-overlay warning. revision, when there is one,
+// says which publication was refused.
+func (l *ConfigResolver) warnInvalid(revision string, err error) {
+	fields := []zap.Field{zap.String("peer", l.id), zap.Error(err)}
+	if revision != "" {
+		fields = append(fields, zap.String("revision", revision))
+	}
+	l.logger.Warn(l.logPrefix+": ignoring invalid live connection pool config", fields...)
 }
 
 // resolvedConfig pairs a valid Config with the overlay it was resolved from.

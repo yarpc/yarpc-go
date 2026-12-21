@@ -40,11 +40,14 @@ import (
 // instead hold the aggregate across all of a transport's pools/peers, and the
 // counters accumulate pool-wide scaling events.
 const (
-	componentTag   = "component"
-	serviceTag     = "service"
-	transportTag   = "transport"
-	bandTag        = "band"
-	componentYarpc = "yarpc"
+	componentTag    = "component"
+	serviceTag      = "service"
+	transportTag    = "transport"
+	bandTag         = "band"
+	sourceTag       = "source"
+	outcomeTag      = "outcome"
+	componentYarpc  = "yarpc"
+	outcomeRejected = "rejected"
 )
 
 // MetricsParams holds parameters needed to create a Metrics instance.
@@ -134,6 +137,15 @@ type Metrics struct {
 	// many active connections currently have that many streams open, sampled
 	// by the scaling monitor.
 	connectionsByStreams []*metrics.Gauge
+
+	// liveConfigRejectedTotal counts live pool configs from an external
+	// config source that a pool refused to apply because they resolved to an
+	// invalid Config. Each pool counts a published config once (see
+	// RejectionObserver), so the total is the number of rejected configs seen
+	// across all pools, not the number of RPCs or monitor ticks that ran
+	// while one was in force. It carries constant source and outcome tags, so
+	// an alert can select it without further filtering.
+	liveConfigRejectedTotal *metrics.Counter
 }
 
 // Band bounds. Each bound is the inclusive upper edge of a band, and anything
@@ -326,7 +338,7 @@ func newMetrics(p MetricsParams) *Metrics {
 }
 
 // metricsCount is how many handles registerMetrics registers.
-const metricsCount = 17
+const metricsCount = 18
 
 // registerMetrics registers the metric handles on p.Meter, calling warn for
 // each one that fails to register and leaving that handle nil.
@@ -494,6 +506,24 @@ func registerMetrics(p MetricsParams, warn func(msg string, err error)) *Metrics
 		warn("failed to create connections by streams gauges", err)
 	}
 
+	// The counter's own tags are fixed, like the shared ones: source and
+	// outcome never vary, so no per-config, per-peer or per-error series exists.
+	rejectedTags := metrics.Tags{
+		componentTag: componentYarpc,
+		serviceTag:   p.ServiceName,
+		transportTag: p.Transport,
+		sourceTag:    SourceObjectConfig,
+		outcomeTag:   outcomeRejected,
+	}
+	m.liveConfigRejectedTotal, err = p.Meter.Counter(metrics.Spec{
+		Name:      prefix + "_live_config_issues_total",
+		Help:      "Total number of live connection pool configs from an external config source that a pool refused to apply because they were invalid, counted once per pool and published config, aggregated across all peers.",
+		ConstTags: rejectedTags,
+	})
+	if err != nil {
+		warn("failed to create live config issues counter", err)
+	}
+
 	return m
 }
 
@@ -579,6 +609,13 @@ func (m *Metrics) incScaleUpBlocked() {
 		return
 	}
 	m.scaleUpBlockedTotal.Inc()
+}
+
+func (m *Metrics) incLiveConfigRejected() {
+	if m == nil || m.liveConfigRejectedTotal == nil {
+		return
+	}
+	m.liveConfigRejectedTotal.Inc()
 }
 
 func (m *Metrics) addActiveStreams(delta int64) {

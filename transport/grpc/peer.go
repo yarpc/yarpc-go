@@ -68,6 +68,14 @@ type grpcPeer struct {
 	lastValidLivePool    atomic.Value               // connpool.Config, last snapshot that passed validation
 	invalidLiveWarned    atomic.Bool                // warn once per invalid live streak; skip later ticks until valid again
 
+	// outboundLiveSnapshot is outboundLiveProvider for a snapshot provider.
+	// At most one of the two is set, and either replaces the global hook.
+	outboundLiveSnapshot LiveConnectionPoolSnapshotProvider
+	// liveRejections counts the snapshots this peer refuses. It is set only
+	// with outboundLiveSnapshot: a plain provider says nothing about what it
+	// published, so there is nothing to count.
+	liveRejections *connpool.RejectionObserver
+
 	// notReadyTimeout overrides grpcNotReadyTimeout when positive (tests only).
 	notReadyTimeout time.Duration
 }
@@ -101,6 +109,10 @@ func (t *Transport) newPeer(address string, options *dialOptions) (*grpcPeer, er
 		cancel:               cancel,
 		startupPool:          startupPool,
 		outboundLiveProvider: options.poolConfigProvider,
+		outboundLiveSnapshot: options.poolSnapshotProvider,
+	}
+	if options.poolSnapshotProvider != nil {
+		p.liveRejections = connpool.NewRejectionObserver(t.metrics)
 	}
 	p.lastValidLivePool.Store(p.startupPool)
 	t.options.logger.Debug("grpc: connection pool config resolved",
@@ -136,7 +148,7 @@ func (t *Transport) newPeer(address string, options *dialOptions) (*grpcPeer, er
 
 	// Start the monitor when scaling is on at create, or when a live hook may
 	// enable it later (and to wind extras down if live turns scaling off).
-	startMonitor := p.startupPool.DynamicScalingEnabled || p.liveProvider() != nil
+	startMonitor := p.startupPool.DynamicScalingEnabled || p.hasLiveProvider()
 
 	if err := p.pool.Start(initialConnCount, startMonitor); err != nil {
 		p.cancel()

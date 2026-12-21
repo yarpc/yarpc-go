@@ -273,13 +273,21 @@ func dialTestClientConn(t *testing.T) *grpc.ClientConn {
 }
 
 // assertConnPoolMetricTags checks every conn_pool_* series on root carries the
-// component/service/transport tags the grpc transport has always used.
+// component/service/transport tags the grpc transport has always used. The live
+// config rejection counter also has two constant tags of its own.
 func assertConnPoolMetricTags(t *testing.T, root *metrics.Root, serviceName string) {
 	t.Helper()
 	want := map[string]string{
 		"component": "yarpc",
 		"service":   serviceName,
 		"transport": "grpc",
+	}
+	wantRejected := map[string]string{
+		"component": "yarpc",
+		"service":   serviceName,
+		"transport": "grpc",
+		"source":    "objectconfig",
+		"outcome":   "rejected",
 	}
 	samples := scrapePoolMetrics(t, root)
 	require.NotEmpty(t, samples)
@@ -291,6 +299,10 @@ func assertConnPoolMetricTags(t *testing.T, root *metrics.Root, serviceName stri
 				continue
 			}
 			labels[k] = v
+		}
+		if s.name == "conn_pool_live_config_issues_total" {
+			assert.Equal(t, wantRejected, labels, "series %s", s.name)
+			continue
 		}
 		assert.Equal(t, want, labels, "series %s", s.name)
 	}

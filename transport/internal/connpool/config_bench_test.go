@@ -60,6 +60,15 @@ func BenchmarkConfigResolverGet(b *testing.B) {
 			_ = local
 		})
 	})
+	b.Run("ProviderRejectedUnchanged", func(b *testing.B) {
+		// MinConnections above the startup max: invalid once merged, so every
+		// Get revalidates it and falls back to the last valid config.
+		r := NewConfigResolver(startup, func() Override { return Override{MinConnections: 99} }, nil, "bench", "peer")
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			sinkResolved = r.Get()
+		}
+	})
 	b.Run("ProviderChangingEveryCall", func(b *testing.B) {
 		n := 0
 		r := NewConfigResolver(startup, func() Override {

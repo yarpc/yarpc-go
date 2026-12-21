@@ -266,9 +266,86 @@ func WithDynamicConnectionScaling(enabled bool) TransportOption {
 // scalingMonitorInterval is live: the monitor rereads it after each pass and
 // waits that long (still clamped to 30s). Changing it does not restart the
 // goroutine.
+//
+// WithGlobalLiveConnectionPoolSnapshotProvider is the same hook for a provider
+// that also says which publication its config came from. Both options set the
+// same hook, so the one given last is used.
 func WithGlobalLiveConnectionPoolProvider(p LiveConnectionPoolProvider) TransportOption {
 	return func(options *transportOptions) {
 		options.poolConfigProvider = p
+		options.poolSnapshotProvider = nil
+	}
+}
+
+// LivePoolSourceObjectConfig is the LivePoolSnapshot.Source of a config that a
+// service takes from Object Config. It is the only source whose rejected
+// configs conn_pool_live_config_issues_total counts.
+const LivePoolSourceObjectConfig = "objectconfig"
+
+// LivePoolSnapshot is a live pool config together with where it came from. A
+// LiveConnectionPoolSnapshotProvider returns it so that the transport can tell
+// a published config that it had to ignore from every other kind of config,
+// and report it once.
+type LivePoolSnapshot struct {
+	// Config is the live overlay, with the meaning that
+	// LiveConnectionPoolProvider gives its return value.
+	Config ClientConnectionPoolConfig
+
+	// Source names the config source that published Config. Only
+	// LivePoolSourceObjectConfig is reported on; leave it empty for any other.
+	Source string
+
+	// Generation identifies the publication. The source increases it every
+	// time it publishes a different config, and the transport compares it only
+	// with generations it has seen itself, so it need not be globally unique.
+	// Zero means unknown: the config is applied, but never reported on.
+	Generation uint64
+
+	// FileRevision is free-form text that names the publication in logs, such
+	// as a file version. It is never a metric tag.
+	FileRevision string
+}
+
+// LiveConnectionPoolSnapshotProvider is a LiveConnectionPoolProvider that also
+// returns where each config came from, so that an invalid one can be counted
+// (see LivePoolSnapshot). Everything else about how the config is used is the
+// same: zero fields keep the startup value, an invalid resolved config is
+// ignored and the last valid one kept. It must be safe for concurrent calls
+// from the RPC and monitor paths, and should read an immutable value, so that
+// the config and its generation always go together.
+//
+// A transport that applies a snapshot it finds invalid adds one to
+// conn_pool_live_config_issues_total for each peer that does so, the first
+// time that peer sees that Generation. The counter has the usual component,
+// service and transport tags and the constant tags source=objectconfig and
+// outcome=rejected. Nothing else about how the config is applied changes.
+type LiveConnectionPoolSnapshotProvider func() LivePoolSnapshot
+
+// toSnapshotFunc adapts a LiveConnectionPoolSnapshotProvider to the shared
+// package's provider type.
+func (p LiveConnectionPoolSnapshotProvider) toSnapshotFunc() func() connpool.Snapshot {
+	return func() connpool.Snapshot {
+		s := p()
+		return connpool.Snapshot{
+			Override:   s.Config.override(),
+			Source:     s.Source,
+			Generation: s.Generation,
+			Revision:   s.FileRevision,
+		}
+	}
+}
+
+// WithGlobalLiveConnectionPoolSnapshotProvider installs a live provider for the
+// transport-wide pool, like WithGlobalLiveConnectionPoolProvider, for a
+// provider that returns a LivePoolSnapshot. Every peer uses it unless its
+// outbound has a provider of its own.
+//
+// This option and WithGlobalLiveConnectionPoolProvider set the same hook; the
+// one given last is used.
+func WithGlobalLiveConnectionPoolSnapshotProvider(p LiveConnectionPoolSnapshotProvider) TransportOption {
+	return func(options *transportOptions) {
+		options.poolSnapshotProvider = p
+		options.poolConfigProvider = nil
 	}
 }
 

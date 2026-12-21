@@ -545,6 +545,11 @@ func (t *transportSpec) buildOutbound(outboundConfig *OutboundConfig, tr transpo
 			opts = append(opts, outboundLiveProvider(p))
 		}
 	}
+	if f := trans.options.outboundPoolSnapshotFactory; f != nil {
+		if p := f(kit.OutboundKey(), outboundConfig.ClientConnectionPool); p != nil {
+			opts = append(opts, outboundLiveSnapshotProvider(p))
+		}
+	}
 	dialer := trans.NewDialer(append(
 		[]DialOption{DialerDestinationServiceName(kit.OutboundServiceName())},
 		opts...,

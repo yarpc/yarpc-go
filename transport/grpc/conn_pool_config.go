@@ -111,34 +111,55 @@ func (p *grpcPeer) liveProvider() LiveConnectionPoolProvider {
 	return nil
 }
 
+// hasLiveProvider reports whether this peer has a live hook of either kind.
+func (p *grpcPeer) hasLiveProvider() bool {
+	return p.outboundLiveSnapshot != nil || p.liveProvider() != nil
+}
+
 // livePoolCfg returns the pool knobs for this scale decision: the startup
 // snapshot, overlaid by the live hook when set. A broken live overlay is
 // dropped and the last valid snapshot is used. The whole struct is swapped
 // so the scaler never sees a torn mix of old and new fields.
 func (p *grpcPeer) livePoolCfg() connpool.Config {
-	base := p.startupPool
+	if p.outboundLiveSnapshot != nil {
+		snap := p.outboundLiveSnapshot()
+		cfg, ok := p.resolveLive(snap.Config, snap.FileRevision)
+		p.liveRejections.Observe(snap.Source, snap.Generation, !ok)
+		return cfg
+	}
 	provider := p.liveProvider()
 	if provider == nil {
-		return base
+		return p.startupPool
 	}
-	overlay := provider()
+	cfg, _ := p.resolveLive(provider(), "")
+	return cfg
+}
+
+// resolveLive applies one live overlay to the startup snapshot. It returns the
+// config to use and whether the overlay was accepted: an invalid one is
+// dropped and the last valid snapshot returned instead. revision names the
+// publication the overlay came from, when the provider says, and is only logged.
+func (p *grpcPeer) resolveLive(overlay ClientConnectionPoolConfig, revision string) (connpool.Config, bool) {
+	base := p.startupPool
 	next := applyPoolOverride(base, &overlay)
 	if err := validateResolvedConnPool(next); err != nil {
 		// Warn once per invalid streak. livePoolCfg runs on every RPC
 		// scale-up and monitor tick; logging each time would flood.
 		if p.invalidLiveWarned.CompareAndSwap(false, true) {
-			p.t.options.logger.Warn("grpc: ignoring invalid live connection pool config",
-				zap.String("peer", p.HostPort()),
-				zap.Error(err))
+			fields := []zap.Field{zap.String("peer", p.HostPort()), zap.Error(err)}
+			if revision != "" {
+				fields = append(fields, zap.String("revision", revision))
+			}
+			p.t.options.logger.Warn("grpc: ignoring invalid live connection pool config", fields...)
 		}
 		if v := p.lastValidLivePool.Load(); v != nil {
 			if prev, ok := v.(connpool.Config); ok {
-				return prev
+				return prev, false
 			}
 		}
-		return base
+		return base, false
 	}
 	p.invalidLiveWarned.Store(false)
 	p.lastValidLivePool.Store(next)
-	return next
+	return next, true
 }

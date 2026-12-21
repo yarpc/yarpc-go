@@ -75,6 +75,9 @@ type transportOptions struct {
 	// poolConfigProvider is the global live pool provider. See
 	// WithGlobalLiveConnectionPoolProvider.
 	poolConfigProvider LiveConnectionPoolProvider
+	// poolSnapshotProvider is poolConfigProvider for a snapshot provider. At
+	// most one of the two is set. See WithGlobalLiveConnectionPoolSnapshotProvider.
+	poolSnapshotProvider LiveConnectionPoolSnapshotProvider
 	// outboundPoolFactory builds per-outbound live providers for YAML
 	// outbounds. See WithOutboundLiveConnectionPoolProvider.
 	outboundPoolFactory func(outbound string, yaml *ClientConnectionPoolConfig) LiveConnectionPoolProvider
@@ -363,6 +366,7 @@ func (o *transportOptions) newTransport() *Transport {
 		h2Transport:                buildH2Transport(o),
 		h2PoolConfig:               o.connPool,
 		h2PoolProvider:             o.poolConfigProvider,
+		h2PoolSnapshotProvider:     o.poolSnapshotProvider,
 		h2OutboundPoolFactory:      o.outboundPoolFactory,
 		h2PoolMetrics: connpool.NewMetrics(connpool.MetricsParams{
 			Meter:       o.meter,
@@ -569,6 +573,9 @@ type Transport struct {
 	// h2PoolProvider is the global live pool provider, used by every peer
 	// whose Dialer has no provider of its own.
 	h2PoolProvider LiveConnectionPoolProvider
+	// h2PoolSnapshotProvider is h2PoolProvider for a snapshot provider. At
+	// most one of the two is set.
+	h2PoolSnapshotProvider LiveConnectionPoolSnapshotProvider
 	// h2OutboundPoolFactory builds the per-outbound live provider for
 	// YAML-built outbounds (see buildOutbound).
 	h2OutboundPoolFactory func(outbound string, yaml *ClientConnectionPoolConfig) LiveConnectionPoolProvider
@@ -746,15 +753,26 @@ func (a *Transport) resolveH2PoolConfig(options *dialOptions) (connpool.Config, 
 	return cfg, nil
 }
 
+// h2LiveProvider is where a peer reads its live pool config from. At most one
+// field is set; both nil means no live config.
+type h2LiveProvider struct {
+	plain    LiveConnectionPoolProvider
+	snapshot LiveConnectionPoolSnapshotProvider
+}
+
 // h2PoolProviderFor returns the live pool provider for a peer retained
 // through a Dialer with the given options: the Dialer's own (per-outbound)
-// provider when set, else the transport's global one. Nil means no live
-// config.
-func (a *Transport) h2PoolProviderFor(options *dialOptions) LiveConnectionPoolProvider {
+// provider when set, else the transport's global one.
+func (a *Transport) h2PoolProviderFor(options *dialOptions) h2LiveProvider {
 	if options.poolConfigProvider != nil {
-		return options.poolConfigProvider
+		return h2LiveProvider{plain: options.poolConfigProvider}
 	}
-	return a.h2PoolProvider
+	return a.h2GlobalPoolProvider()
+}
+
+// h2GlobalPoolProvider returns the transport-wide live pool provider.
+func (a *Transport) h2GlobalPoolProvider() h2LiveProvider {
+	return h2LiveProvider{plain: a.h2PoolProvider, snapshot: a.h2PoolSnapshotProvider}
 }
 
 // **NOTE** should only be called while the lock write mutex is acquired

@@ -81,13 +81,23 @@ type httpPeer struct {
 // newPeer creates a peer that uses the transport-wide pool config and the
 // transport's global live provider.
 func newPeer(addr string, t *Transport) *httpPeer {
-	return newPeerWithPool(addr, t, t.h2PoolConfig, t.h2PoolProvider)
+	return newPeerWithPool(addr, t, t.h2PoolConfig, t.h2GlobalPoolProvider())
+}
+
+// resolver returns the resolver of the pool config of the peer at addr, which
+// starts from startup and is overlaid at runtime by this provider.
+func (p h2LiveProvider) resolver(startup connpool.Config, t *Transport, addr string) *connpool.ConfigResolver {
+	if p.snapshot != nil {
+		return connpool.NewSnapshotConfigResolver(startup, p.snapshot.toSnapshotFunc(),
+			connpool.NewRejectionObserver(t.h2PoolMetrics), t.logger, "http2", addr)
+	}
+	return connpool.NewConfigResolver(startup, p.plain.toOverrideFunc(), t.logger, "http2", addr)
 }
 
 // newPeerWithPool creates a peer whose HTTP/2 pool starts from startupPool,
 // which the caller has already validated, and is overlaid at runtime by
-// provider (which may be nil).
-func newPeerWithPool(addr string, t *Transport, startupPool connpool.Config, provider LiveConnectionPoolProvider) *httpPeer {
+// provider (which may be empty).
+func newPeerWithPool(addr string, t *Transport, startupPool connpool.Config, provider h2LiveProvider) *httpPeer {
 	// Create a defused timer for later use.
 	timer := time.NewTimer(0)
 	if !timer.Stop() {
@@ -117,7 +127,7 @@ func newPeerWithPool(addr string, t *Transport, startupPool connpool.Config, pro
 		released:              make(chan struct{}),
 		timer:                 timer,
 		innocentUntilUnixNano: atomic.NewInt64(0),
-		poolConfig:            connpool.NewConfigResolver(startupPool, provider.toOverrideFunc(), t.logger, "http2", addr),
+		poolConfig:            provider.resolver(startupPool, t, addr),
 	}
 }
 
