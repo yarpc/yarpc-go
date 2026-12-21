@@ -65,6 +65,9 @@ type h2ConnSender struct {
 	// whether the pool needs to grow (see connpool.Pool.TryScaleUp), the way
 	// the gRPC outbound does after picking a connection. Nil disables that.
 	pool *connpool.Pool[*http2.ClientConn]
+	// streamClaimed means the stream slot was already claimed via
+	// Pool.AcquireStream, so Do must not increment it again.
+	streamClaimed bool
 }
 
 func (s *h2ConnSender) Do(req *http.Request) (*http.Response, error) {
@@ -74,7 +77,9 @@ func (s *h2ConnSender) Do(req *http.Request) (*http.Response, error) {
 	// the scale-down/idle transitions, which close connections once their
 	// count reaches zero, so releasing it while the body is still being read
 	// would let the pool close a connection under an open stream.
-	s.wrapper.IncStreamCount()
+	if !s.streamClaimed {
+		s.wrapper.IncStreamCount()
+	}
 	if s.pool != nil {
 		s.pool.TryScaleUp(s.wrapper)
 	}
@@ -82,28 +87,40 @@ func (s *h2ConnSender) Do(req *http.Request) (*http.Response, error) {
 	resp, err := s.wrapper.Conn.RoundTrip(req)
 	if err != nil {
 		s.wrapper.DecStreamCount()
-		// A request can fail on its own -- a timeout, a cancelled context, a
-		// stream reset -- without the connection being at fault. Tearing the
-		// connection down for that would abort every other request still in
-		// flight on it, and the replacement dial would add load to a server
-		// that may already be struggling. So only evict a connection that
-		// can no longer carry requests: closed, or closing because of a
-		// GOAWAY or shutdown. (Not CanTakeNewRequest, which is also false
-		// for a healthy connection that is merely at its stream limit.)
-		if st := s.wrapper.Conn.State(); st.Closed || st.Closing {
-			// Evict immediately rather than waiting for the next
-			// health-poll tick (see httpPeer.watchH2Conn). Transition state
-			// first so a concurrent PickConn can't hand this connection to
-			// another request in the window before the pool's watcher
-			// goroutine observes Cancel and removes it.
-			s.wrapper.TransitionState(connpool.StateActive, connpool.StateDraining)
-			s.wrapper.Cancel()
-		}
+		s.retireIfUnusable(req, err)
 		return resp, err
 	}
 
 	resp.Body = &streamCountBody{ReadCloser: resp.Body, release: s.wrapper.DecStreamCount}
 	return resp, nil
+}
+
+// retireIfUnusable retires the connection if req's failed round trip shows it
+// can take no more requests: it is closed, closing (GOAWAY), or out of stream
+// IDs. Per-request failures (timeouts, stream resets) do not retire it, since
+// that would abort the connection's other in-flight requests.
+//
+// Requests whose own context ended are skipped: State can block on x/net's
+// write mutex well past the caller's deadline, and the watcher detects dead
+// connections on its own.
+func (s *h2ConnSender) retireIfUnusable(req *http.Request, err error) {
+	if req.Context().Err() != nil {
+		return
+	}
+	st := s.wrapper.Conn.State()
+	// A connection out of stream IDs is neither closed nor closing, so only
+	// this error reveals it. With StrictMaxConcurrentStreams, x/net returns it
+	// only for a connection that will never take another request.
+	if !st.Closed && !st.Closing && err.Error() != h2ErrClientConnUnusable {
+		return
+	}
+	// Retire now rather than waiting for the watcher, so PickConn stops
+	// handing it out.
+	if s.pool != nil {
+		retireClosedH2ConnState(s.pool, s.wrapper, st.Closed, st.MaxConcurrentStreams > 0)
+	} else {
+		s.wrapper.Retire()
+	}
 }
 
 // streamCountBody holds a response's stream count until the stream is
@@ -136,7 +153,8 @@ func (b *streamCountBody) Close() error {
 const maxH2RetryAttempts = 6
 
 // h2PeerSender routes a request through httpPeer's HTTP/2 connection pool,
-// picking (or lazily dialing) a connection via h2Sender and replaying the
+// picking a connection (or waiting, within the request's context, for the
+// pool to dial one) via h2StreamSenderContext and replaying the
 // request on a different connection when it fails for a reason
 // *http2.Transport would itself have retried transparently -- a GOAWAY, an
 // otherwise-unusable connection, or a refused stream. Talking to a specific
@@ -155,9 +173,16 @@ type h2PeerSender struct {
 
 func (s *h2PeerSender) Do(req *http.Request) (*http.Response, error) {
 	for attempt := 0; ; attempt++ {
-		connSender, err := s.peer.h2Sender()
+		connSender, err := s.peer.h2StreamSenderContext(req.Context())
 		if err != nil {
 			switch {
+			case req.Context().Err() != nil && errors.Is(err, req.Context().Err()):
+				// The request's own deadline or cancellation while waiting
+				// for a connection; returned as-is, like a round-trip one.
+				// Checked against the request's context because a backoff
+				// dial error can also wrap context.DeadlineExceeded, and that
+				// means the peer is unavailable.
+				return nil, err
 			case errors.Is(err, errH2TransportStopping):
 				return nil, yarpcerrors.Newf(yarpcerrors.CodeFailedPrecondition,
 					"HTTP/2 transport is stopping for peer %q: %w", s.peer.addr, err)

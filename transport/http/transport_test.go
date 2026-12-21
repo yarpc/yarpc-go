@@ -434,7 +434,10 @@ func TestH2PoolMetricsTrackDialAndTeardown(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, res.Body.Close())
 
-	assert.EqualValues(t, 1, activeConnGauge(), "dialing the peer's first connection should increment the gauge")
+	// The goroutine that dialed the connection refreshes the gauge once it has
+	// published it, which can be a moment after the request that found it.
+	require.Eventually(t, func() bool { return activeConnGauge() == 1 }, testtime.Second, testtime.Millisecond,
+		"dialing the peer's first connection should increment the gauge")
 
 	pool := p.loadH2Pool()
 	require.NotNil(t, pool)
@@ -522,9 +525,8 @@ func TestDialH2ConnNewClientConnFailure(t *testing.T) {
 }
 
 // TestH2SenderReusesExistingConnection drives two requests through the same
-// peer and asserts a single dial: the second h2Sender call must return via
-// pool.PickConn's fast path (checked both before and after acquiring
-// h2DialMu) instead of dialing again.
+// peer and asserts a single dial: the second h2Sender call must find the
+// connection the first one dialed, instead of dialing again.
 func TestH2SenderReusesExistingConnection(t *testing.T) {
 	var dials atomic.Int32
 	server := newH2TestServer(func(_ net.Conn, state http.ConnState) {
@@ -560,11 +562,9 @@ func TestH2SenderReusesExistingConnection(t *testing.T) {
 }
 
 // TestH2SenderConcurrentFirstDial hammers a single cold peer's h2Sender
-// concurrently. Only one goroutine should win the race to create the pool
-// and dial the first connection; every other goroutine must take one of
-// h2Sender's two PickConn fast paths (the unlocked check before acquiring
-// h2DialMu, and the re-check immediately after acquiring it) rather than
-// attempting its own dial or pool creation.
+// concurrently. Only one goroutine should win the race to create the pool, and
+// the pool should dial the first connection once: every other goroutine waits
+// for that dial instead of attempting its own.
 func TestH2SenderConcurrentFirstDial(t *testing.T) {
 	var dials atomic.Int32
 	server := newH2TestServer(func(_ net.Conn, state http.ConnState) {
@@ -672,10 +672,12 @@ func TestWatchH2ConnEvictsUnhealthyConnection(t *testing.T) {
 }
 
 // TestWatchH2ConnKeepsSaturatedConnection checks that the health poll does
-// not evict a healthy connection that has merely reached the server's
-// concurrent-stream limit: it cannot take a new request right now
-// (CanTakeNewRequest is false), but it is not broken, and evicting it would
-// abort the request in flight on it.
+// not retire a healthy connection that has merely reached the server's
+// concurrent-stream limit: it cannot start another stream right now, but it is
+// not broken, and retiring it would abort the request in flight on it. A
+// request that finds the connection at its limit waits there for a stream to
+// free up (see buildH2Transport's StrictMaxConcurrentStreams), so it is the
+// request left waiting that shows the connection is saturated.
 func TestWatchH2ConnKeepsSaturatedConnection(t *testing.T) {
 	origInterval := defaultH2ConnHealthPollInterval
 	defaultH2ConnHealthPollInterval = testtime.Millisecond * 10
@@ -719,18 +721,36 @@ func TestWatchH2ConnKeepsSaturatedConnection(t *testing.T) {
 
 	w := p.loadH2Pool().PickConn()
 	require.NotNil(t, w)
-	require.Eventually(t, func() bool { return !w.Conn.CanTakeNewRequest() },
-		testtime.Second, testtime.Millisecond,
-		"precondition: the one-stream connection must be saturated")
+	// The slow request went out as soon as the connection was dialed, before
+	// the client read the server's stream limit. Until it has, the client
+	// assumes more streams are allowed and the server refuses a second one
+	// rather than making it wait, so wait for the limit to be known.
+	require.Eventually(t, func() bool { return w.Conn.State().MaxConcurrentStreams == 1 },
+		testtime.Second, testtime.Millisecond, "the client must have read the server's stream limit")
 
-	// Give the 10ms health poll many chances to (wrongly) evict it.
+	// The server allows one stream at a time, and the slow request has it, so
+	// this one waits for it.
+	waiting := doAsync(t, sender, server.URL+"/")
+	require.Eventually(t, func() bool { return w.Conn.State().StreamsPending == 1 },
+		testtime.Second, testtime.Millisecond, "the second request must be waiting for a stream")
+	assert.EqualValues(t, 2, w.StreamCount(), "a request waiting for a stream is in flight on the connection")
+
+	// Give the 10ms health poll many chances to (wrongly) retire it.
 	time.Sleep(20 * defaultH2ConnHealthPollInterval)
+	select {
+	case <-waiting:
+		t.Fatal("precondition: the connection must be at the server's stream limit")
+	default:
+	}
 	assert.True(t, w.IsActive(), "a saturated but healthy connection must stay in service")
 	assert.NoError(t, w.Context().Err(), "a saturated but healthy connection must not be cancelled")
 
 	releaseSlow()
 	res := <-inFlight
 	require.NoError(t, res.err, "the in-flight request must complete")
+	require.NoError(t, res.resp.Body.Close())
+	res = <-waiting
+	require.NoError(t, res.err, "the request that waited for a stream must complete")
 	require.NoError(t, res.resp.Body.Close())
 }
 

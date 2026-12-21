@@ -142,7 +142,20 @@ func UseHTTP2() OutboundOption {
 // The peer chooser must use the transport's RetainPeer to obtain peer
 // instances and return those peers to the outbound when it calls Choose.
 // The concrete peer type is private and intrinsic to the HTTP transport.
+//
+// With UseHTTP2, peers of an outbound built this way dial their HTTP/2
+// connections on the first request, not at transport start, because the
+// chooser retains them itself.
 func (t *Transport) NewOutbound(chooser peer.Chooser, opts ...OutboundOption) *Outbound {
+	o := t.newOutbound(chooser, opts)
+	o.initOutbound()
+	return o
+}
+
+// newOutbound applies opts without finishing construction, so callers can
+// inspect the options (e.g. useHTTP2) before building the chooser. Call
+// initOutbound once the chooser is set.
+func (t *Transport) newOutbound(chooser peer.Chooser, opts []OutboundOption) *Outbound {
 	o := &Outbound{
 		once:              lifecycle.NewOnce(),
 		chooser:           chooser,
@@ -154,7 +167,10 @@ func (t *Transport) NewOutbound(chooser peer.Chooser, opts ...OutboundOption) *O
 	for _, opt := range opts {
 		opt(o)
 	}
+	return o
+}
 
+func (o *Outbound) initOutbound() {
 	if o.useHTTP2 {
 		if o.tlsConfig != nil {
 			panic("http2 with tls is not supported")
@@ -167,9 +183,8 @@ func (t *Transport) NewOutbound(chooser peer.Chooser, opts ...OutboundOption) *O
 		o.client = client
 		o.sender = &transportSender{Client: client}
 	}
-	o.unaryCallWithInterceptor = outboundinterceptor.NewUnaryChain(o, t.unaryOutboundInterceptor)
-	o.onewayCallWithInterceptor = outboundinterceptor.NewOnewayChain(o, t.onewayOutboundInterceptor)
-	return o
+	o.unaryCallWithInterceptor = outboundinterceptor.NewUnaryChain(o, o.transport.unaryOutboundInterceptor)
+	o.onewayCallWithInterceptor = outboundinterceptor.NewOnewayChain(o, o.transport.onewayOutboundInterceptor)
 }
 
 func createHTTP1Client(o *Outbound) *http.Client {
@@ -223,23 +238,26 @@ func NewOutbound(chooser peer.Chooser, opts ...OutboundOption) *Outbound {
 // to the specified URL.
 //
 // The URLTemplate option has no effect in this form.
+//
+// With UseHTTP2, the peer's HTTP/2 connections are dialed in the background
+// once the transport is running (see MinConnections).
 func (t *Transport) NewSingleOutbound(uri string, opts ...OutboundOption) *Outbound {
 	return t.newSingleOutbound(uri, t.outboundPeerTransport(), opts...)
 }
 
 // newSingleOutbound builds NewSingleOutbound's outbound, retaining its one
 // peer through peerTransport: the Transport itself, or a Dialer decorating it.
+// For HTTP/2 the peer is retained via warmingPeerTransport.
 func (t *Transport) newSingleOutbound(uri string, peerTransport peer.Transport, opts ...OutboundOption) *Outbound {
 	parsedURL, err := url.Parse(uri)
 	if err != nil {
 		panic(err.Error())
 	}
 
-	chooser := peerchooser.NewSingle(hostport.PeerIdentifier(parsedURL.Host), peerTransport)
 	opts = append(opts, URLTemplate(uri))
-	o := t.NewOutbound(chooser, opts...)
-	o.unaryCallWithInterceptor = outboundinterceptor.NewUnaryChain(o, t.unaryOutboundInterceptor)
-	o.onewayCallWithInterceptor = outboundinterceptor.NewOnewayChain(o, t.onewayOutboundInterceptor)
+	o := t.newOutbound(nil, opts)
+	o.chooser = peerchooser.NewSingle(hostport.PeerIdentifier(parsedURL.Host), warmingPeerTransport(peerTransport, o.useHTTP2))
+	o.initOutbound()
 	return o
 }
 

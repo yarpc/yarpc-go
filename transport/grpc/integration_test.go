@@ -65,6 +65,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 func TestYARPCBasic(t *testing.T) {
@@ -1582,6 +1583,84 @@ func TestYARPCErrorsConverted(t *testing.T) {
 
 // --- connection pool integration tests ---
 
+func TestRetiringConnectionKeepsStreamUntilRPCFinishes(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := grpc.NewServer()
+	srv.RegisterService(&grpc.ServiceDesc{
+		ServiceName: defaultServiceName,
+		HandlerType: (*interface{})(nil),
+		Streams: []grpc.StreamDesc{{
+			StreamName: "stream", ClientStreams: true, ServerStreams: true,
+			Handler: func(_ interface{}, stream grpc.ServerStream) error {
+				if err := stream.RecvMsg(&emptypb.Empty{}); err != io.EOF {
+					return err
+				}
+				return stream.SendMsg(&emptypb.Empty{})
+			},
+		}},
+	}, struct{}{})
+	go func() { _ = srv.Serve(listener) }()
+	defer srv.Stop()
+
+	tr := NewTransport(WithDynamicConnectionScaling(false))
+	require.NoError(t, tr.Start())
+	defer func() { assert.NoError(t, tr.Stop()) }()
+	out := tr.NewSingleOutbound(listener.Addr().String())
+	require.NoError(t, out.Start())
+	defer func() { assert.NoError(t, out.Stop()) }()
+
+	for _, tc := range []struct {
+		name      string
+		halfClose bool // half-close, then receive the response
+		readToEOF bool // and receive on to io.EOF
+	}{
+		{name: "receive to the end after half-close", halfClose: true, readToEOF: true},
+		{name: "receive only the response after half-close", halfClose: true},
+		{name: "cancel without another stream operation"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Outlasts the wait below, so that a call that does not end by itself
+			// is not ended by its context.
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			p, done, err := out.Chooser().Choose(ctx, nil)
+			require.NoError(t, err)
+			done(nil)
+			pool := p.(*grpcPeer).pool
+			w, err := pool.AcquireConn(ctx)
+			require.NoError(t, err)
+
+			stream, err := out.CallStream(ctx, &transport.StreamRequest{
+				Meta: &transport.RequestMeta{Caller: "caller", Service: "service", Encoding: "raw", Procedure: "stream"},
+			})
+			require.NoError(t, err)
+			require.EqualValues(t, 1, w.StreamCount())
+			require.True(t, pool.Retire(w, errors.New("test retirement")))
+
+			if tc.halfClose {
+				require.NoError(t, stream.Close(ctx))
+				require.NoError(t, w.Context().Err(), "CloseSend must not release the connection")
+				msg, err := stream.ReceiveMessage(ctx)
+				require.NoError(t, err)
+				require.NoError(t, msg.Body.Close())
+				if tc.readToEOF {
+					_, err = stream.ReceiveMessage(ctx)
+					require.ErrorIs(t, err, io.EOF)
+				}
+			} else {
+				cancel()
+			}
+			select {
+			case <-w.StoppedC:
+				require.Zero(t, w.StreamCount())
+			case <-time.After(5 * time.Second):
+				t.Fatal("retired connection did not close when the RPC finished")
+			}
+		})
+	}
+}
+
 // poolMetricSnapshot reads connection-pool gauges and counters with atomic
 // loads (via the Prometheus handler) so tests can sample them while pool
 // goroutines are still running; root.Snapshot() would race.
@@ -1763,9 +1842,11 @@ func TestConnectionPoolIdleReactivation(t *testing.T) {
 		// check -- tryScaleUp only reads its stream count.
 		overBudget, err := p.pool.AddConn()
 		require.NoError(t, err)
-		for i := 0; i < 85; i++ {
-			overBudget.IncStreamCount()
-		}
+		waitReady(t, overBudget) // a connection that is not ready yet is not picked
+		// One stream is at the threshold, and the connection carrying it is the
+		// only one that takes calls: one more connection is what the load calls
+		// for, and the idle one is it.
+		overBudget.IncStreamCount()
 		p.tryScaleUp(overBudget)
 
 		require.Eventually(t, func() bool {
@@ -1784,15 +1865,19 @@ func TestConnectionPoolIdleReactivation(t *testing.T) {
 }
 
 // TestConnectionPoolNoActiveConnectionsReturnsUnavailable verifies that when
-// all pool connections are draining (non-active) and the YARPC peer is still
-// considered Available by the chooser, invoke() returns UnavailableErrorf
-// rather than hanging or panicking.
+// all pool connections are out of service for good (retiring), and the pool
+// cannot dial another, invoke() returns UnavailableErrorf rather than hanging
+// or panicking.
 //
-// Marking connections as connStateDraining (our internal state) does not
-// cancel their contexts, so monitorConnWrapper stays blocked in
-// WaitForStateChange and does not update the peer's YARPC status.  The
-// chooser therefore still returns the peer, but pickConn() finds no active
-// connections and the outbound returns UnavailableErrorf immediately.
+// Marking connections as retiring (our internal state) does not cancel their
+// contexts, so monitorConnWrapper stays blocked in WaitForStateChange and does
+// not update the peer's YARPC status.  The chooser therefore still returns the
+// peer, but the peer has no active connection to send the call on. It asks the
+// pool for one; the pool's dial fails, and the outbound returns
+// UnavailableErrorf at once, rather than waiting for a retry.
+//
+// A draining or idle connection would not do for this: the pool reactivates
+// those before it dials.
 func TestConnectionPoolNoActiveConnectionsReturnsUnavailable(t *testing.T) {
 	t.Parallel()
 	te := testEnvOptions{
@@ -1812,17 +1897,64 @@ func TestConnectionPoolNoActiveConnectionsReturnsUnavailable(t *testing.T) {
 		onFinish(nil)
 		p := apiPeer.(*grpcPeer)
 
-		// Mark every connection as draining without cancelling contexts.
+		// The peer cannot dial another connection.
+		p.pool.Dial = func(context.Context) (*grpc.ClientConn, error) {
+			return nil, errors.New("test: cannot dial")
+		}
+		// Retire every connection without cancelling contexts.
 		// monitorConnWrapper goroutines remain blocked in WaitForStateChange,
 		// so the YARPC peer status stays Available — Choose will still return
-		// this peer, but pickConn() will find no active connections.
+		// this peer, but it will find no active connections.
 		for _, c := range p.pool.LoadConns() {
-			c.TransitionState(connpool.StateActive, connpool.StateDraining)
+			require.True(t, c.TransitionState(connpool.StateActive, connpool.StateRetiring))
 		}
 
+		start := time.Now()
 		err = e.SetValueYARPC(ctx, "foo", "bar")
 		require.Error(t, err)
 		assert.True(t, yarpcerrors.IsUnavailable(err),
-			"expected UnavailableErrorf when all connections are draining, got: %v", err)
+			"expected UnavailableErrorf when all connections are retiring, got: %v", err)
+		assert.Contains(t, err.Error(), "test: cannot dial")
+		assert.Less(t, time.Since(start), 3*time.Second, "the call is told at once, and does not wait for its deadline")
+	})
+}
+
+// TestConnectionPoolNoActiveConnectionsDialsAReplacement verifies that when
+// every pool connection is out of service for good, a call is not failed: the
+// pool dials a replacement, and the call waits for it and is served.
+func TestConnectionPoolNoActiveConnectionsDialsAReplacement(t *testing.T) {
+	t.Parallel()
+	te := testEnvOptions{
+		TransportOptions: []TransportOption{
+			WithDynamicConnectionScaling(true),
+			MinConnections(1),
+			MaxConnections(3),
+		},
+	}
+	te.do(t, func(t *testing.T, e *testEnv) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		apiPeer, onFinish, err := e.Outbound.peerChooser.Choose(ctx, &transport.Request{})
+		require.NoError(t, err)
+		onFinish(nil)
+		p := apiPeer.(*grpcPeer)
+		old := p.pool.LoadConns()
+		require.NotEmpty(t, old)
+		for _, c := range old {
+			require.True(t, c.TransitionState(connpool.StateActive, connpool.StateRetiring))
+		}
+
+		require.NoError(t, e.SetValueYARPC(ctx, "foo", "bar"))
+
+		var replacements int
+		for _, c := range p.pool.LoadConns() {
+			if c.IsActive() {
+				replacements++
+				for _, o := range old {
+					assert.NotSame(t, o, c)
+				}
+			}
+		}
+		assert.Equal(t, 1, replacements, "the pool dialed one connection, to replace what was out of service")
 	})
 }

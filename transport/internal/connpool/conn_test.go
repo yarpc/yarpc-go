@@ -128,6 +128,7 @@ func TestState_ConstantsKeepIotaOrdering(t *testing.T) {
 	assert.Equal(t, State(1), StateDraining)
 	assert.Equal(t, State(2), StateIdle)
 	assert.Equal(t, State(3), StateClosing)
+	assert.Equal(t, State(4), StateRetiring)
 }
 
 func TestWrapper_GetSetStateRoundTrips(t *testing.T) {
@@ -208,4 +209,178 @@ func TestWrapper_TransitionStateConcurrentSingleWinner(t *testing.T) {
 
 		assert.EqualValues(t, 1, atomic.LoadInt32(&wins), "exactly one transition must win")
 	}
+}
+
+// --- readiness ---
+
+func TestWrapper_ReadinessDefaults(t *testing.T) {
+	w := newWrapper(context.Background(), &fakeConn{})
+
+	assert.True(t, w.IsReady(), "a pool that never reports readiness must treat a new connection as usable")
+	assert.True(t, w.EverReady())
+}
+
+func TestWrapper_SetInitialReady(t *testing.T) {
+	notYet := newWrapper(context.Background(), &fakeConn{})
+	notYet.setInitialReady(false)
+	assert.False(t, notYet.IsReady())
+	assert.False(t, notYet.EverReady(), "a connection published not ready has not been ready")
+
+	now := newWrapper(context.Background(), &fakeConn{})
+	now.setInitialReady(true)
+	assert.True(t, now.IsReady())
+	assert.True(t, now.EverReady())
+}
+
+func TestWrapper_EverReadyIsSetByReadyAndNeverCleared(t *testing.T) {
+	w := newWrapper(context.Background(), &fakeConn{})
+	w.setInitialReady(false)
+	require.False(t, w.EverReady())
+
+	w.SetReady(false)
+	assert.False(t, w.EverReady(), "marking it not ready does not make it have been ready")
+
+	w.SetReady(true)
+	assert.True(t, w.EverReady())
+
+	w.SetReady(false)
+	assert.False(t, w.IsReady())
+	assert.True(t, w.EverReady(), "it has been ready, and still has")
+}
+
+func TestWrapper_Used(t *testing.T) {
+	w := newWrapper(context.Background(), &fakeConn{})
+	assert.False(t, w.Used())
+
+	w.IncStreamCount()
+	w.DecStreamCount()
+
+	assert.True(t, w.Used(), "a stream that has finished still means it was used")
+}
+
+// --- retirement ---
+
+func TestWrapper_RetireWithNoStreamsCancelsAtOnce(t *testing.T) {
+	w := newWrapper(context.Background(), &fakeConn{})
+
+	require.True(t, w.Retire())
+
+	assert.Equal(t, StateRetiring, w.GetState())
+	assert.False(t, w.IsActive())
+	assert.Error(t, w.Context().Err(), "nothing is using it, so it can be closed now")
+}
+
+func TestWrapper_RetireWaitsForTheLastStream(t *testing.T) {
+	w := newWrapper(context.Background(), &fakeConn{})
+	w.IncStreamCount()
+	w.IncStreamCount()
+
+	require.True(t, w.Retire())
+
+	assert.Equal(t, StateRetiring, w.GetState())
+	assert.NoError(t, w.Context().Err(), "streams are running on it")
+	w.DecStreamCount()
+	assert.NoError(t, w.Context().Err(), "one stream is still running on it")
+	w.DecStreamCount()
+	assert.Error(t, w.Context().Err(), "the last stream finishing lets it close")
+}
+
+func TestWrapper_RetireFromEveryLiveState(t *testing.T) {
+	for _, from := range []State{StateActive, StateDraining, StateIdle} {
+		w := newWrapper(context.Background(), &fakeConn{})
+		w.setState(from)
+
+		assert.True(t, w.Retire(), "from state %d", from)
+		assert.Equal(t, StateRetiring, w.GetState(), "from state %d", from)
+	}
+}
+
+func TestWrapper_RetireIsOnlyDoneOnce(t *testing.T) {
+	w := newWrapper(context.Background(), &fakeConn{})
+	require.True(t, w.Retire())
+
+	assert.False(t, w.Retire())
+	assert.Equal(t, StateRetiring, w.GetState())
+}
+
+func TestWrapper_RetireDoesNotTakeAConnectionThatIsBeingClosed(t *testing.T) {
+	w := newWrapper(context.Background(), &fakeConn{})
+	w.setState(StateClosing)
+
+	assert.False(t, w.Retire())
+	assert.Equal(t, StateClosing, w.GetState())
+	assert.NoError(t, w.Context().Err())
+}
+
+func TestWrapper_FinishingStreamsOfAConnectionThatIsNotRetiringDoesNotCancelIt(t *testing.T) {
+	for _, state := range []State{StateActive, StateDraining, StateIdle} {
+		w := newWrapper(context.Background(), &fakeConn{})
+		w.setState(state)
+		w.IncStreamCount()
+
+		w.DecStreamCount()
+
+		assert.NoError(t, w.Context().Err(), "state %d: only the idle cleanup closes these", state)
+	}
+}
+
+// Retire and the last stream finishing may race: one of them must cancel, and
+// neither may cancel before the last stream is done.
+func TestWrapper_RetireRacingTheLastStream(t *testing.T) {
+	for range 200 {
+		w := newWrapper(context.Background(), &fakeConn{})
+		w.IncStreamCount()
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); w.Retire() }()
+		go func() { defer wg.Done(); w.DecStreamCount() }()
+		wg.Wait()
+
+		assert.Error(t, w.Context().Err(), "a retired connection with no streams must be cancelled")
+	}
+}
+
+func TestWrapper_TryIncStreamCount(t *testing.T) {
+	t.Run("succeeds on active connection", func(t *testing.T) {
+		w := newWrapper(context.Background(), &fakeConn{})
+		require.True(t, w.TryIncStreamCount())
+		assert.EqualValues(t, 1, w.StreamCount())
+		assert.True(t, w.Used())
+		w.DecStreamCount()
+		assert.EqualValues(t, 0, w.StreamCount())
+	})
+
+	t.Run("rejects non-active states", func(t *testing.T) {
+		for _, state := range []State{StateDraining, StateIdle, StateClosing, StateRetiring} {
+			w := newWrapper(context.Background(), &fakeConn{})
+			w.setState(state)
+			assert.False(t, w.TryIncStreamCount(), "state %d", state)
+			assert.EqualValues(t, 0, w.StreamCount(), "state %d", state)
+			assert.False(t, w.Used(), "state %d", state)
+		}
+	})
+
+	t.Run("racing Retire never cancels a claimed stream and always cancels once drained", func(t *testing.T) {
+		for range 500 {
+			w := newWrapper(context.Background(), &fakeConn{})
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				w.Retire()
+			}()
+			go func() {
+				defer wg.Done()
+				if w.TryIncStreamCount() {
+					// A claimed stream must observe a live context until DecStreamCount.
+					assert.NoError(t, w.Context().Err())
+					w.DecStreamCount()
+				}
+			}()
+			wg.Wait()
+			assert.EqualValues(t, 0, w.StreamCount())
+			assert.Error(t, w.Context().Err(), "retired connection with zero streams must be cancelled")
+		}
+	})
 }

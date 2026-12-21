@@ -77,8 +77,10 @@ type ClientConnectionPoolConfig struct {
 	ScaleDownGap float64 `config:"scaleDownGap"`
 
 	// MinConnections is the minimum number of connections kept per peer.
-	// The first connection is dialed on the peer's first request; the
-	// scaling monitor then fills the pool up to this count. Defaults to 1.
+	// HTTP/2 outbounds built from configuration or with NewSingleOutbound
+	// dial this many connections per peer when the transport starts; other
+	// peers dial them on their first request. Has no effect with dynamic
+	// scaling off (one connection per peer). Defaults to 1.
 	MinConnections int `config:"minConnections"`
 
 	// MaxConnections is the maximum number of connections allowed per peer.
@@ -187,8 +189,10 @@ func ScaleDownGap(f float64) TransportOption {
 }
 
 // MinConnections sets the minimum number of connections YARPC maintains to
-// each peer. The first connection is dialed on the peer's first request; the
-// scaling monitor then fills the pool up to this count.
+// each peer. HTTP/2 outbounds built from configuration or with
+// NewSingleOutbound dial these connections when the transport starts; other
+// peers dial them on their first request. Has no effect with dynamic scaling
+// off (see WithDynamicConnectionScaling).
 //
 // The default is 1. Must be <= MaxConnections; retaining a peer fails
 // otherwise.
@@ -329,6 +333,11 @@ type dialOptions struct {
 	// through this Dialer. YAML outbounds get this from
 	// WithOutboundLiveConnectionPoolProvider.
 	poolConfigProvider LiveConnectionPoolProvider
+
+	// warmH2 makes retained peers dial their HTTP/2 pool at transport start
+	// (see httpPeer.warmH2). Set internally by warmingPeerTransport; it does
+	// not affect which peer is retained.
+	warmH2 bool
 }
 
 var emptyDialOpts = &dialOptions{}

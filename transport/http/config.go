@@ -486,15 +486,17 @@ func (ts *transportSpec) buildOutbound(oc *OutboundConfig, t transport.Transport
 		return x.newSingleOutbound(oc.URL, peerTransport, opts...), nil
 	}
 
-	chooser, err := oc.BuildPeerChooser(peerTransport, hostport.Identify, k)
-	if err != nil {
-		return nil, fmt.Errorf("cannot configure peer chooser for HTTP outbound: %v", err)
-	}
-
 	if oc.URL != "" {
 		opts = append(opts, URLTemplate(oc.URL))
 	}
-	return x.NewOutbound(chooser, opts...), nil
+	o := x.newOutbound(nil, opts)
+	chooser, err := oc.BuildPeerChooser(warmingPeerTransport(peerTransport, o.useHTTP2), hostport.Identify, k)
+	if err != nil {
+		return nil, fmt.Errorf("cannot configure peer chooser for HTTP outbound: %v", err)
+	}
+	o.chooser = chooser
+	o.initOutbound()
+	return o, nil
 }
 
 func (ts *transportSpec) buildUnaryOutbound(oc *OutboundConfig, t transport.Transport, k *yarpcconfig.Kit) (transport.UnaryOutbound, error) {

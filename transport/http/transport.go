@@ -459,6 +459,14 @@ func buildH2Transport(options *transportOptions) *http2.Transport {
 		// would drop the pool under its floor until the monitor re-dialed.
 		PingTimeout:     defaultHTTP2PingTimeout,
 		ReadIdleTimeout: defaultHTTP2ReadIdleTimeout,
+		// Requests at the server's stream limit wait for a free stream rather
+		// than failing with "client conn not usable" (which x/net expects its
+		// own pool to handle by dialing). The peer's pool decides when to add
+		// connections; waiting requests count toward its in-flight load.
+		StrictMaxConcurrentStreams: true,
+		// Never asked for connections; it only receives x/net's MarkDead
+		// calls for GOAWAY and broken connections (see h2ConnDeaths).
+		ConnPool: &h2ConnDeaths{},
 	}
 }
 
@@ -545,8 +553,12 @@ type Transport struct {
 	// the transport. They cannot be waited on inside releasePeer: it runs
 	// under a.lock, which other transport paths take.
 	releasedPoolWg sync.WaitGroup
+	// h2WarmStarted is set when the transport starts. Until then, peers that
+	// ask to be warmed only record the request, and Start warms them. Guarded
+	// by lock.
+	h2WarmStarted bool
 	// h2PoolsStopping freezes first-pool creation under lock before Stop
-	// snapshots the peers. h2Sender publishes pools under the same lock, so
+	// snapshots the peers. h2PoolForUse publishes pools under the same lock, so
 	// every pool is either in the snapshot or tracked by releasedPoolWg.
 	// Later releases must not add to that WaitGroup while Stop waits on it.
 	// Guarded by lock.
@@ -554,7 +566,7 @@ type Transport struct {
 	// h2PoolMetrics holds the shared, transport-wide connection-pool metric
 	// handles (active/draining/idle connection gauges, scale-event and
 	// dial-outcome counters). It is created once here and each peer's pool
-	// gets its own connpool.Reporter feeding into it (see h2Sender in
+	// gets its own connpool.Reporter feeding into it (see h2PoolForUse in
 	// peer.go), so registration happens exactly once regardless of how many
 	// peers - including duplicate peers - are created or recreated over the
 	// Transport's lifetime. This is the same connpool.Metrics/Reporter
@@ -575,8 +587,23 @@ var _ transport.Transport = (*Transport)(nil)
 // Start starts the HTTP transport.
 func (a *Transport) Start() error {
 	return a.once.Start(func() error {
-		return nil // Nothing to do
+		a.startH2Warming()
+		return nil
 	})
+}
+
+// startH2Warming warms the peers that HTTP/2 outbounds retained before the
+// transport started, and makes peers retained from now on warm as they are
+// retained (see httpPeer.warmH2).
+func (a *Transport) startH2Warming() {
+	a.lock.Lock()
+	defer a.lock.Unlock()
+	a.h2WarmStarted = true
+	for _, p := range a.peers {
+		if p.h2WarmRequested.Load() {
+			p.startWarmH2()
+		}
+	}
 }
 
 // Stop stops the HTTP transport.
@@ -616,6 +643,16 @@ func (a *Transport) stopPeerH2Pools() {
 	}
 }
 
+// h2ConnDeaths returns the registry through which the h2Transport reports
+// dead connections, or nil if the transport was built without one.
+func (a *Transport) h2ConnDeaths() *h2ConnDeaths {
+	if a.h2Transport == nil {
+		return nil
+	}
+	deaths, _ := a.h2Transport.ConnPool.(*h2ConnDeaths)
+	return deaths
+}
+
 // dialH2Conn dials a raw connection to addr using the transport's configured
 // dial settings and wraps it as an *http2.ClientConn. Used as the Dial
 // function for every peer's HTTP/2 connpool.Pool (see peer.go).
@@ -624,7 +661,16 @@ func (a *Transport) dialH2Conn(ctx context.Context, addr string) (*http2.ClientC
 	if err != nil {
 		return nil, err
 	}
+	// NewClientConn writes the HTTP/2 preface before it returns, and takes no
+	// context. A connection whose first write blocks (a dialer may hand back
+	// one that handshakes on first use) would hold up the pool's shutdown, and
+	// the scaling slot, until it did not. So ctx ending closes the connection,
+	// which ends the write.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	cc, err := a.h2Transport.NewClientConn(conn)
+	if !stop() {
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		conn.Close()
 		return nil, err
@@ -651,6 +697,9 @@ func (a *Transport) retainPeer(pid peer.Identifier, options *dialOptions, connec
 		return nil, err
 	}
 	p.Subscribe(sub)
+	if options.warmH2 {
+		p.warmH2()
+	}
 	return p, nil
 }
 
