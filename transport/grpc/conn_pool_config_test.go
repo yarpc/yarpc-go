@@ -22,11 +22,13 @@ package grpc
 
 import (
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/net/metrics"
 	"go.uber.org/yarpc/peer/abstractpeer"
 	"go.uber.org/yarpc/transport/internal/connpool"
 	"go.uber.org/zap"
@@ -296,4 +298,37 @@ func TestLivePoolCfg_LogsInvalidOnce(t *testing.T) {
 	_ = p.livePoolCfg()
 	_ = p.livePoolCfg()
 	assert.True(t, p.invalidLiveWarned.Load())
+}
+
+func liveRejected(root *metrics.Root, transport string) int64 {
+	for _, c := range root.Snapshot().Counters {
+		if c.Name == "conn_pool_live_config_rejected_total" && c.Tags["transport"] == transport {
+			return c.Value
+		}
+	}
+	return -1
+}
+
+func TestLivePoolCfg_CountsRejectionOncePerStreak(t *testing.T) {
+	root := metrics.New()
+	var live atomic.Pointer[ClientConnectionPoolConfig]
+	live.Store(&ClientConnectionPoolConfig{MaxConnections: 8})
+	p := liveTestPeer(t, baseTestPoolConfig(), func() ClientConnectionPoolConfig { return *live.Load() })
+	p.t.metrics = connpool.NewMetrics(connpool.MetricsParams{Meter: root.Scope(), Transport: "grpc"})
+	p.t.options.logger = zap.NewNop()
+
+	p.livePoolCfg()
+	assert.EqualValues(t, 0, liveRejected(root, "grpc"), "a valid overlay is not counted")
+
+	live.Store(&ClientConnectionPoolConfig{MinConnections: 99}) // min above max once merged
+	for range 5 {
+		p.livePoolCfg()
+	}
+	assert.EqualValues(t, 1, liveRejected(root, "grpc"), "counted once per invalid streak, not on every call")
+
+	live.Store(&ClientConnectionPoolConfig{MaxConnections: 9})
+	p.livePoolCfg()
+	live.Store(&ClientConnectionPoolConfig{MinConnections: 99})
+	p.livePoolCfg()
+	assert.EqualValues(t, 2, liveRejected(root, "grpc"), "recovery re-arms the count for the next streak")
 }

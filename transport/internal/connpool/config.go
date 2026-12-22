@@ -155,6 +155,7 @@ type ConfigResolver struct {
 	logger    *zap.Logger
 	logPrefix string
 	id        string
+	metrics   *Metrics
 
 	// last is the most recent overlay that resolved to a valid Config, with
 	// the Config it produced. It starts as the zero overlay and startup, and
@@ -181,6 +182,12 @@ func NewConfigResolver(startup Config, provider func() Override, logger *zap.Log
 		id:        id,
 	}
 	l.last.Store(&resolvedConfig{cfg: startup})
+	return l
+}
+
+// WithMetrics sets where Get counts the live overlays it refuses, and returns l.
+func (l *ConfigResolver) WithMetrics(m *Metrics) *ConfigResolver {
+	l.metrics = m
 	return l
 }
 
@@ -219,10 +226,13 @@ func (l *ConfigResolver) Get() Config {
 	}
 	next := l.startup.Apply(&overlay)
 	if err := next.Validate(); err != nil {
-		if l.logger != nil && l.invalidWarned.CompareAndSwap(false, true) {
-			l.logger.Warn(l.logPrefix+": ignoring invalid live connection pool config",
-				zap.String("peer", l.id),
-				zap.Error(err))
+		if l.invalidWarned.CompareAndSwap(false, true) {
+			l.metrics.IncLiveConfigRejected()
+			if l.logger != nil {
+				l.logger.Warn(l.logPrefix+": ignoring invalid live connection pool config",
+					zap.String("peer", l.id),
+					zap.Error(err))
+			}
 		}
 		return last.cfg
 	}

@@ -26,6 +26,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/net/metrics"
 	"go.uber.org/yarpc"
 	"go.uber.org/yarpc/peer/roundrobin"
 	"go.uber.org/yarpc/transport/internal/connpool"
@@ -525,4 +526,28 @@ func TestTransportSpecAcceptsDialOptions(t *testing.T) {
 		assert.Equal(t, 7, p.poolConfig.Startup().MinConnections)
 		assert.Equal(t, 9, p.poolConfig.Startup().MaxConnections)
 	}
+}
+
+func liveRejected(root *metrics.Root, transport string) int64 {
+	for _, c := range root.Snapshot().Counters {
+		if c.Name == "conn_pool_live_config_rejected_total" && c.Tags["transport"] == transport {
+			return c.Value
+		}
+	}
+	return -1
+}
+
+func TestInvalidLiveOverlayIsCounted(t *testing.T) {
+	root := metrics.New()
+	bad := func() ClientConnectionPoolConfig { return ClientConnectionPoolConfig{MinConnections: 99} }
+	tr := NewTransport(Meter(root.Scope()), ServiceName("test-svc"), WithGlobalLiveConnectionPoolProvider(bad))
+	require.NoError(t, tr.Start())
+	t.Cleanup(func() { assert.NoError(t, tr.Stop()) })
+	pi, err := tr.NewDialer().WithConnectionIsolation().RetainPeer(testIdentifier{"127.0.0.1:1"}, idSubscriber{1})
+	require.NoError(t, err)
+
+	for range 3 {
+		pi.(*httpPeer).poolConfig.Get()
+	}
+	assert.EqualValues(t, 1, liveRejected(root, "http2"))
 }

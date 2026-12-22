@@ -105,6 +105,9 @@ type Metrics struct {
 	// scaleUpBlockedTotal counts scale-up attempts that were skipped because
 	// the pool was already at MaxConnections.
 	scaleUpBlockedTotal *metrics.Counter
+	// liveConfigRejectedTotal counts live pool configs a pool refused because
+	// they were invalid once merged, once per pool per invalid streak.
+	liveConfigRejectedTotal *metrics.Counter
 	// connectionsByInFlight holds, per band of connectionLoadBuckets, how many
 	// active connections currently carry that many in-flight requests. It is
 	// sampled by the scaling monitor. Index i is the band labelled
@@ -326,7 +329,7 @@ func newMetrics(p MetricsParams) *Metrics {
 }
 
 // metricsCount is how many handles registerMetrics registers.
-const metricsCount = 17
+const metricsCount = 18
 
 // registerMetrics registers the metric handles on p.Meter, calling warn for
 // each one that fails to register and leaving that handle nil.
@@ -485,6 +488,15 @@ func registerMetrics(p MetricsParams, warn func(msg string, err error)) *Metrics
 		warn("failed to create pending requests gauge", err)
 	}
 
+	m.liveConfigRejectedTotal, err = p.Meter.Counter(metrics.Spec{
+		Name:      prefix + "_live_config_rejected_total",
+		Help:      "Total number of live pool configs a pool refused to apply because they were invalid once merged, counted once per pool per invalid streak, aggregated across all peers.",
+		ConstTags: tags,
+	})
+	if err != nil {
+		warn("failed to create live config rejected counter", err)
+	}
+
 	m.connectionsByStreams, err = registerBandGauges(p.Meter, metrics.Spec{
 		Name:      prefix + "_connections_by_streams",
 		Help:      "Number of active HTTP/2 connections per band of open streams, sampled by the scaling monitor across all peers. The band tag is a whole-number range such as 3-5. HTTP/2 only; not reported for gRPC.",
@@ -579,6 +591,14 @@ func (m *Metrics) incScaleUpBlocked() {
 		return
 	}
 	m.scaleUpBlockedTotal.Inc()
+}
+
+// IncLiveConfigRejected records a live config a pool refused to apply.
+func (m *Metrics) IncLiveConfigRejected() {
+	if m == nil || m.liveConfigRejectedTotal == nil {
+		return
+	}
+	m.liveConfigRejectedTotal.Inc()
 }
 
 func (m *Metrics) addActiveStreams(delta int64) {
