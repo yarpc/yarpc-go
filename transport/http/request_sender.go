@@ -65,6 +65,9 @@ type h2ConnSender struct {
 	// whether the pool needs to grow (see connpool.Pool.TryScaleUp), the way
 	// the gRPC outbound does after picking a connection. Nil disables that.
 	pool *connpool.Pool[*http2.ClientConn]
+	// observer tracks wire-level SETTINGS and GOAWAY frames for wrapper.Conn
+	// when available (see h2FrameObserver).
+	observer *h2FrameObserver
 	// streamClaimed means the stream slot was already claimed via
 	// Pool.AcquireStream, so Do must not increment it again.
 	streamClaimed bool
@@ -108,16 +111,21 @@ func (s *h2ConnSender) retireIfUnusable(req *http.Request, err error) {
 		return
 	}
 	st := s.wrapper.Conn.State()
+	closing := st.Closing || (s.observer != nil && s.observer.gotGoAway())
 	// A connection out of stream IDs is neither closed nor closing, so only
 	// this error reveals it. With StrictMaxConcurrentStreams, x/net returns it
 	// only for a connection that will never take another request.
-	if !st.Closed && !st.Closing && err.Error() != h2ErrClientConnUnusable {
+	if !st.Closed && !closing && err.Error() != h2ErrClientConnUnusable {
 		return
+	}
+	seenSettings := st.MaxConcurrentStreams > 0
+	if s.observer != nil {
+		seenSettings = s.observer.hasSeenSettings()
 	}
 	// Retire now rather than waiting for the watcher, so PickConn stops
 	// handing it out.
 	if s.pool != nil {
-		retireClosedH2ConnState(s.pool, s.wrapper, st.Closed, st.MaxConcurrentStreams > 0)
+		retireClosedH2ConnState(s.pool, s.wrapper, st.Closed, seenSettings)
 	} else {
 		s.wrapper.Retire()
 	}

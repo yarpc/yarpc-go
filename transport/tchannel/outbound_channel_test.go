@@ -21,6 +21,7 @@
 package tchannel
 
 import (
+	"context"
 	"net"
 	"strings"
 	"testing"
@@ -35,7 +36,6 @@ import (
 	"go.uber.org/yarpc/internal/testtime"
 	"go.uber.org/yarpc/peer"
 	"go.uber.org/yarpc/peer/hostport"
-	"golang.org/x/net/context"
 )
 
 func TestOutboundChannel(t *testing.T) {

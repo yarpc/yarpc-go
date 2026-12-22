@@ -35,7 +35,7 @@ agents:
   queue: buildkite-gcp
 
 steps:
-  - name: ":go: 1.23 test - %n"
+  - name: ":go: 1.27 test - %n"
     parallelism: 6
     plugins:
       - kubernetes:
@@ -48,9 +48,9 @@ steps:
                 - |-
                   make codecov
       - docker-compose#v3.13.0:
-          run: yarpc-go-1.23
+          run: yarpc-go-1.27
 
-  - name: ":go: 1.23 race test - %n"
+  - name: ":go: 1.27 race test - %n"
     parallelism: 6
     plugins:
       - kubernetes:
@@ -63,9 +63,9 @@ steps:
                 - |-
                   make test
       - docker-compose#v3.13.0:
-          run: yarpc-go-1.23
+          run: yarpc-go-1.27
 
-  - name: ":go: 1.23 crossdock"
+  - name: ":go: 1.27 crossdock"
     plugins:
       - kubernetes:
           <<: *kubernetes
@@ -77,9 +77,9 @@ steps:
                 - |-
                   make crossdock-codecov
       - docker-compose#v3.13.0:
-          run: yarpc-go-1.23
+          run: yarpc-go-1.27
 
-  - name: ":go: 1.23 lint"
+  - name: ":go: 1.27 lint"
     plugins:
       - kubernetes:
           <<: *kubernetes
@@ -91,9 +91,9 @@ steps:
                 - |-
                   make lint
       - docker-compose#v3.13.0:
-          run: yarpc-go-1.23
+          run: yarpc-go-1.27
 
-  - name: ":go: 1.23 examples"
+  - name: ":go: 1.27 examples"
     plugins:
       - kubernetes:
           <<: *kubernetes
@@ -105,4 +105,4 @@ steps:
                 - |-
                   make examples
       - docker-compose#v3.13.0:
-          run: yarpc-go-1.23
+          run: yarpc-go-1.27

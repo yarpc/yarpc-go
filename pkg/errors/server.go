@@ -109,7 +109,7 @@ func newServerEncodingError(req *transport.Request, encodings []transport.Encodi
 		// The server controls response encoding, so the client is not at fault.
 		code = yarpcerrors.CodeInternal
 	}
-	return yarpcerrors.Newf(code, strings.Join(parts, " "))
+	return yarpcerrors.Newf(code, "%s", strings.Join(parts, " "))
 }
 
 // newEncodingMismatchError returns an error indicating that the request

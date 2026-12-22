@@ -561,6 +561,9 @@ type Transport struct {
 	// so that duplicate peers pointed at the same address end up with
 	// independent HTTP/2 connections rather than sharing one.
 	h2Transport *http2.Transport
+	// h2Observers maps live *http2.ClientConn instances created by dialH2Conn
+	// to their wire-level frame observers (see h2FrameObserver).
+	h2Observers sync.Map // *http2.ClientConn -> *h2FrameObserver
 	// h2PoolConfig is the transport-wide connpool.Config every peer's HTTP/2
 	// pool starts from, before a Dialer's OutboundConnectionPool override
 	// and any live provider are applied (see resolveH2PoolConfig and
@@ -683,6 +686,19 @@ func (a *Transport) h2ConnDeaths() *h2ConnDeaths {
 	return deaths
 }
 
+// h2Observer returns the frame observer registered for cc, or nil if none.
+func (a *Transport) h2Observer(cc *http2.ClientConn) *h2FrameObserver {
+	if v, ok := a.h2Observers.Load(cc); ok {
+		return v.(*h2FrameObserver)
+	}
+	return nil
+}
+
+// forgetH2Observer removes the frame observer registered for cc.
+func (a *Transport) forgetH2Observer(cc *http2.ClientConn) {
+	a.h2Observers.Delete(cc)
+}
+
 // dialH2Conn dials a raw connection to addr using the transport's configured
 // dial settings and wraps it as an *http2.ClientConn. Used as the Dial
 // function for every peer's HTTP/2 connpool.Pool (see peer.go).
@@ -691,19 +707,25 @@ func (a *Transport) dialH2Conn(ctx context.Context, addr string) (*http2.ClientC
 	if err != nil {
 		return nil, err
 	}
+	obs, wrappedConn := newH2FrameObserver(conn)
 	// NewClientConn writes the HTTP/2 preface before it returns, and takes no
 	// context. A connection whose first write blocks (a dialer may hand back
 	// one that handshakes on first use) would hold up the pool's shutdown, and
 	// the scaling slot, until it did not. So ctx ending closes the connection,
 	// which ends the write.
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	cc, err := a.h2Transport.NewClientConn(conn)
+	stop := context.AfterFunc(ctx, func() { _ = wrappedConn.Close() })
+	cc, err := a.h2Transport.NewClientConn(wrappedConn)
 	if !stop() {
 		return nil, ctx.Err()
 	}
 	if err != nil {
-		conn.Close()
+		wrappedConn.Close()
 		return nil, err
+	}
+	a.h2Observers.Store(cc, obs)
+	obs.setOnClose(func() { a.forgetH2Observer(cc) })
+	if deaths := a.h2ConnDeaths(); deaths != nil {
+		obs.setOnGoAway(func() { deaths.MarkDead(cc) })
 	}
 	return cc, nil
 }

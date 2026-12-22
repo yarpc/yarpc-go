@@ -176,7 +176,12 @@ func (p *httpPeer) h2SenderFor(ctx context.Context, claimStream bool) (sender, e
 		return nil, err
 	}
 	p.countH2ActivePeer()
-	return &h2ConnSender{wrapper: w, pool: pool, streamClaimed: claimStream}, nil
+	return &h2ConnSender{
+		wrapper:       w,
+		pool:          pool,
+		observer:      p.transport.h2Observer(w.Conn),
+		streamClaimed: claimStream,
+	}, nil
 }
 
 // h2PoolForUse returns this peer's HTTP/2 connection pool, creating it empty
@@ -340,10 +345,26 @@ func (p *httpPeer) watchH2Conn(w *connpool.Wrapper[*http2.ClientConn]) {
 	pool := p.loadH2Pool()
 	p.countH2ActivePeer()
 	p.startH2Monitor(pool)
+	obs := p.transport.h2Observer(w.Conn)
+	if obs != nil {
+		// watchH2Conn owns cleanup of the observer so it remains readable
+		// after peer close until the watcher exits.
+		obs.clearOnClose()
+		defer p.transport.forgetH2Observer(w.Conn)
+	}
 	deaths := p.transport.h2ConnDeaths()
-	dead := deaths.watch(w.Conn)
+	dead := deaths.watchWithObserver(w.Conn, obs)
 	defer deaths.forget(w.Conn)
 	pingTimeout := defaultHTTP2PingTimeout
+	seenSettingsFrom := func(st http2.ClientConnState) bool {
+		if obs != nil {
+			return obs.hasSeenSettings()
+		}
+		return st.MaxConcurrentStreams > 0
+	}
+	isClosing := func(st http2.ClientConnState) bool {
+		return st.Closing || (obs != nil && obs.gotGoAway())
+	}
 
 	// Pings and State polls run in their own goroutines: State takes x/net's
 	// write mutex, which a write stuck on an unresponsive peer can hold until
@@ -377,7 +398,7 @@ func (p *httpPeer) watchH2Conn(w *connpool.Wrapper[*http2.ClientConn]) {
 			var goAway, closed, seenSettings bool
 			if err != nil && w.Context().Err() == nil && !errors.Is(err, context.DeadlineExceeded) {
 				st := w.Conn.State()
-				goAway, closed, seenSettings = st.Closing, st.Closed, st.MaxConcurrentStreams > 0
+				goAway, closed, seenSettings = isClosing(st), st.Closed, seenSettingsFrom(st)
 			}
 			pinged <- pingResult{err: err, goAway: goAway, closed: closed, seenSettings: seenSettings}
 		}()
@@ -388,7 +409,7 @@ func (p *httpPeer) watchH2Conn(w *connpool.Wrapper[*http2.ClientConn]) {
 		go func() {
 			defer bgWg.Done()
 			st := w.Conn.State()
-			polled <- pollResult{closed: st.Closed, closing: st.Closing, seenSettings: st.MaxConcurrentStreams > 0}
+			polled <- pollResult{closed: st.Closed, closing: isClosing(st), seenSettings: seenSettingsFrom(st)}
 		}()
 	}
 	ping()

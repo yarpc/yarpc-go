@@ -326,7 +326,9 @@ func TestWatchH2ConnRetiredConnectionIsFreedOnceItClosesWhileAResponseBodyIsOpen
 	poll := 10 * time.Millisecond
 	h2Timings(t, poll, time.Hour)
 	s := newRawH2Server(t)
-	s.handler = func(c *rawH2Conn, streamID uint32) { _ = c.respondWithBody(streamID, "hello") }
+	// Keep the stream open (no END_STREAM) so net/http keeps the connection
+	// open after GOAWAY(1) rather than closing an idle connection immediately.
+	s.handler = func(c *rawH2Conn, streamID uint32) { _ = c.respondOpenBody(streamID, "hello") }
 	_, pool := newWatchedPool(t, s.addr())
 	w, err := pool.AddConn()
 	require.NoError(t, err)
@@ -334,15 +336,12 @@ func TestWatchH2ConnRetiredConnectionIsFreedOnceItClosesWhileAResponseBodyIsOpen
 	res := <-doAsync(t, &h2ConnSender{wrapper: w, pool: pool}, s.url()+"/")
 	require.NoError(t, res.err)
 
-	// x/net forgets a finished stream on its own goroutine, and closes a
-	// connection that has had GOAWAY when it forgets the last one. Wait for it
-	// to, so that the GOAWAY is for a connection that is only being left.
-	require.Eventually(t, func() bool { return w.Conn.State().StreamsActive == 0 }, 5*time.Second, time.Millisecond)
 	require.NoError(t, s.conn(t, 0).goAway(1))
 	require.Eventually(t, func() bool { return w.GetState() == connpool.StateRetiring }, 5*time.Second, time.Millisecond)
 	time.Sleep(20 * poll) // many chances to (wrongly) release it
 	assert.NoError(t, w.Context().Err(), "a connection the peer is only leaving is kept while a body is open")
 
+	require.NoError(t, s.conn(t, 0).endStream(1))
 	s.conn(t, 0).close()
 
 	waitStopped(t, w)

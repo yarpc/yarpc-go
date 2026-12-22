@@ -21,7 +21,12 @@
 package http
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
+	"io"
+	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -190,4 +195,90 @@ func TestH2ConnDeathsForgetStopsTracking(t *testing.T) {
 	_, tracked := deaths.conns.Load(cc)
 	assert.False(t, tracked)
 	assert.False(t, isClosed(dead), "a connection that is no longer watched is not reported")
+}
+
+func TestH2FrameObserverSettingsAndGoAway(t *testing.T) {
+	t.Run("settings with payload then goaway across fragmented reads", func(t *testing.T) {
+		var wire bytes.Buffer
+		fr := http2.NewFramer(&wire, nil)
+		require.NoError(t, fr.WriteSettings(http2.Setting{ID: http2.SettingMaxConcurrentStreams, Val: 100}))
+		require.NoError(t, fr.WritePing(false, [8]byte{1, 2, 3, 4, 5, 6, 7, 8}))
+		require.NoError(t, fr.WriteGoAway(1, http2.ErrCodeNo, []byte("bye")))
+
+		c1, c2 := net.Pipe()
+		t.Cleanup(func() { _ = c1.Close(); _ = c2.Close() })
+		obs, wrapped := newH2FrameObserver(c1)
+		var goAwayCalls atomic.Int32
+		obs.setOnGoAway(func() { goAwayCalls.Add(1) })
+
+		go func() {
+			// Drip 2 bytes at a time to exercise header and payload boundaries.
+			raw := wire.Bytes()
+			for i := 0; i < len(raw); i += 2 {
+				end := i + 2
+				if end > len(raw) {
+					end = len(raw)
+				}
+				_, _ = c2.Write(raw[i:end])
+			}
+			_ = c2.Close()
+		}()
+
+		got, err := io.ReadAll(wrapped)
+		require.NoError(t, err)
+		assert.Equal(t, wire.Bytes(), got)
+		assert.True(t, obs.hasSeenSettings())
+		assert.True(t, obs.gotGoAway())
+		assert.Equal(t, int32(1), goAwayCalls.Load())
+	})
+
+	t.Run("empty settings marks seenSettings immediately", func(t *testing.T) {
+		var wire bytes.Buffer
+		fr := http2.NewFramer(&wire, nil)
+		require.NoError(t, fr.WriteSettings())
+		require.NoError(t, fr.WriteGoAway(0, http2.ErrCodeNo, nil))
+
+		c1, c2 := net.Pipe()
+		t.Cleanup(func() { _ = c1.Close(); _ = c2.Close() })
+		obs, wrapped := newH2FrameObserver(c1)
+		go func() {
+			_, _ = c2.Write(wire.Bytes())
+			_ = c2.Close()
+		}()
+
+		_, err := io.ReadAll(wrapped)
+		require.NoError(t, err)
+		assert.True(t, obs.hasSeenSettings())
+		assert.True(t, obs.gotGoAway())
+		// Registering after GOAWAY fires immediately.
+		called := false
+		obs.setOnGoAway(func() { called = true })
+		assert.True(t, called)
+	})
+
+	t.Run("non-HTTP/2 peer never sets seenSettings or goAway", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		t.Cleanup(func() { _ = c1.Close(); _ = c2.Close() })
+		obs, wrapped := newH2FrameObserver(c1)
+		go func() {
+			_, _ = c2.Write([]byte("HTTP/1.1 400 Bad Request\r\n\r\n"))
+			_ = c2.Close()
+		}()
+
+		_, err := io.ReadAll(wrapped)
+		require.NoError(t, err)
+		assert.False(t, obs.hasSeenSettings())
+		assert.False(t, obs.gotGoAway())
+	})
+
+	t.Run("TLS connection preserves ConnectionState", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		t.Cleanup(func() { _ = c1.Close(); _ = c2.Close() })
+		tlsConn := tls.Client(c1, &tls.Config{ServerName: "example.com", InsecureSkipVerify: true})
+		_, wrapped := newH2FrameObserver(tlsConn)
+		cs, ok := wrapped.(connectionStater)
+		require.True(t, ok, "TLS conn wrapper must forward ConnectionState")
+		assert.Equal(t, tlsConn.ConnectionState().ServerName, cs.ConnectionState().ServerName)
+		assert.Equal(t, tlsConn.ConnectionState().HandshakeComplete, cs.ConnectionState().HandshakeComplete)
+	})
 }

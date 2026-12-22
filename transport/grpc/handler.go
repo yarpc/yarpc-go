@@ -21,6 +21,7 @@
 package grpc
 
 import (
+	"context"
 	"strings"
 	"time"
 
@@ -31,7 +32,6 @@ import (
 	"go.uber.org/yarpc/internal/grpcerrorcodes"
 	"go.uber.org/yarpc/yarpcerrors"
 	"go.uber.org/zap"
-	"golang.org/x/net/context"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"

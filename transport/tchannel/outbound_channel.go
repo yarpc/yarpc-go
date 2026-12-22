@@ -21,11 +21,11 @@
 package tchannel
 
 import (
+	"context"
 	"net"
 
 	"github.com/uber/tchannel-go"
 	"go.uber.org/yarpc/api/peer"
-	"golang.org/x/net/context"
 )
 
 var _ peer.Transport = (*outboundChannel)(nil)

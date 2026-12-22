@@ -253,6 +253,21 @@ func (c *rawH2Conn) respond(streamID uint32) error {
 // respondWithBody answers the request on streamID with a 200 and body, and ends
 // the stream.
 func (c *rawH2Conn) respondWithBody(streamID uint32, body string) error {
+	return c.respondBody(streamID, body, true)
+}
+
+// respondOpenBody answers the request on streamID with a 200 and body while
+// keeping the stream open (no END_STREAM).
+func (c *rawH2Conn) respondOpenBody(streamID uint32, body string) error {
+	return c.respondBody(streamID, body, false)
+}
+
+// endStream finishes an open stream with an empty END_STREAM DATA frame.
+func (c *rawH2Conn) endStream(streamID uint32) error {
+	return c.write(func(fr *http2.Framer) error { return fr.WriteData(streamID, true, nil) })
+}
+
+func (c *rawH2Conn) respondBody(streamID uint32, body string, endStream bool) error {
 	var block bytes.Buffer
 	if err := hpack.NewEncoder(&block).WriteField(hpack.HeaderField{Name: ":status", Value: "200"}); err != nil {
 		return err
@@ -265,7 +280,7 @@ func (c *rawH2Conn) respondWithBody(streamID uint32, body string) error {
 		}); err != nil {
 			return err
 		}
-		return fr.WriteData(streamID, true, []byte(body))
+		return fr.WriteData(streamID, endStream, []byte(body))
 	})
 }
 

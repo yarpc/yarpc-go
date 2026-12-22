@@ -8,12 +8,17 @@ FILTER_GOVET := grep -v \
 	-e 'possible formatting directive in Error call' \
 	-e 'Example.*refers to unknown identifier'
 
-# Regexes for 'staticcheck' rules to ignore
+# Regexes for 'staticcheck' rules to ignore.
+# Note: golang.org/x/net/http2 and h2c deprecations are ignored here because
+# migrating the HTTP/2 transport off x/net/http2 is tracked separately from
+# the Go 1.27 toolchain upgrade.
 FILTER_STATICCHECK := grep -v \
 	-e 'grpc.CallCustomCodec is deprecated: use ForceCodec instead' \
-	-e '"io/ioutil" has been deprecated since Go 1.19' \
+	-e 'io/ioutil.*has been deprecated since Go 1.19' \
 	-e 'yarpcStatus.Name is deprecated' \
-	-e 'status.Name is deprecated'
+	-e 'status.Name is deprecated' \
+	-e '(\*go\.uber\.org/yarpc/yarpcerrors\.Status)\.Name is deprecated' \
+	-e 'golang\.org/x/net/http2.* is deprecated'
 
 ERRCHECK_FLAGS := -ignoretests
 ERRCHECK_EXCLUDES := \.Close\(\) \.Stop\(\) fmt\.Fprint
@@ -47,7 +52,7 @@ build: __eval_packages ## go build all packages
 .PHONY: generate
 generate: $(GEN_BINS) $(GEN_BINS_INTERNAL) ## call generation script
 	@GOBIN=$(BIN) go install github.com/golang/mock/mockgen
-	@GOBIN=$(BIN) go install golang.org/x/tools/cmd/stringer@v0.20.0
+	@GOBIN=$(BIN) go install golang.org/x/tools/cmd/stringer@v0.51.0
 	@PATH=$(BIN):$$PATH ./etc/bin/generate.sh
 ifdef WITHIN_DOCKER
 	@chown -R --reference . .
