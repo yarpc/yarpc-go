@@ -24,9 +24,9 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -41,7 +41,6 @@ import (
 	"go.uber.org/yarpc/transport/internal/tls/muxlistener"
 	"go.uber.org/yarpc/yarpcerrors"
 	"go.uber.org/zap"
-	"golang.org/x/net/http2"
 )
 
 const (
@@ -241,12 +240,11 @@ func WriteTimeout(timeout time.Duration) InboundOption {
 // ReadTimeout is used instead. When HTTP/2 and the HTTP/2 shutdown helper are
 // enabled (the default) and the TLS mode is Disabled, the inbound closes
 // prior-knowledge h2c connections that have had no open stream for that long
-// itself, instead of x/net/http2: it writes a GOAWAY and a PING, waits up to 1
-// second for the client's PING ACK, then hands the connection over to the
-// HTTP/2 server, which writes the final GOAWAY and closes the connection once
-// its streams finish. HTTP2IdleCloseTimeout bounds this close. Connections
-// upgraded from HTTP/1.1 (h2c Upgrade) and TLS connections keep x/net/http2's
-// own idle close.
+// itself, instead of net/http's HTTP/2 server: it writes a GOAWAY and a PING,
+// waits up to 1 second for the client's PING ACK, then hands the connection
+// over to the HTTP/2 server, which writes the final GOAWAY and closes the
+// connection once its streams finish. HTTP2IdleCloseTimeout bounds this close.
+// TLS connections keep net/http's own idle close.
 func IdleTimeout(timeout time.Duration) InboundOption {
 	return func(i *Inbound) {
 		i.server.IdleTimeout = timeout
@@ -434,25 +432,25 @@ func (i *Inbound) start() error {
 	i.server.Handler = httpHandler
 	idleTimeout := i.h2cIdleTimeout()
 	if i.disableHTTP2 {
-		// Cannot enable shutdown helper if HTTP/2 is disabled
+		// Cannot enable shutdown helper if HTTP/2 is disabled.
 		i.disableHTTP2ShutdownHelper = true
+		var protos http.Protocols
+		protos.SetHTTP1(true)
+		i.server.Protocols = &protos
 	} else {
-		h2s := &http2.Server{}
-		err := http2.ConfigureServer(i.server.Server, h2s)
-		if err != nil {
-			return fmt.Errorf("failed to configure HTTP/2 server: %w", err)
-		}
-		var noIdleCloseH2S *http2.Server
+		var protos http.Protocols
+		protos.SetHTTP1(true)
+		protos.SetHTTP2(true)
+		protos.SetUnencryptedHTTP2(true)
+		i.server.Protocols = &protos
 		if idleTimeout > 0 {
-			// The shutdown helper closes the idle h2c connections it tracks,
-			// gracefully: x/net/http2 must not close them itself. It still
-			// closes the others: upgraded from HTTP/1.1, or not tracked.
-			// The shallow copy shares h2s's internal connection-tracking state
-			// (a pointer), so i.server.Shutdown still reaches connections served
-			// by noIdleCloseH2S (guarded by TestInboundH2CStopWithIdleCloseConn).
-			copied := *h2s
-			copied.IdleTimeout = xNetTimeoutValue
-			noIdleCloseH2S = &copied
+			// The shutdown helper closes idle prior-knowledge h2c connections
+			// gracefully with two GOAWAY frames: disable net/http's own
+			// single-phase HTTP/2 idle timer while preserving IdleTimeout for
+			// HTTP/1.1 connections.
+			if err := initHTTP2WithoutIdleClose(i.server.Server); err != nil {
+				return err
+			}
 			connState := i.server.ConnState
 			i.server.ConnState = func(conn net.Conn, state http.ConnState) {
 				if connState != nil {
@@ -461,7 +459,6 @@ func (i *Inbound) start() error {
 				h2cConnState(conn, state)
 			}
 		}
-		i.server.Handler = newBufferedH2CHandler(i.server.Handler, h2s, noIdleCloseH2S)
 	}
 
 	addr := i.addr
@@ -487,15 +484,27 @@ func (i *Inbound) start() error {
 			return errors.New("HTTP TLS enabled but configuration not provided")
 		}
 
+		tlsConfig := i.tlsConfig
+		if !i.disableHTTP2 {
+			// The mux listener terminates TLS with this config, not with
+			// http.Server.TLSConfig, so "h2" must be advertised here.
+			tlsConfig = withHTTP2ALPN(tlsConfig)
+		}
+
 		listener = muxlistener.NewListener(muxlistener.Config{
 			Listener:      listener,
-			TLSConfig:     i.tlsConfig,
+			TLSConfig:     tlsConfig,
 			ServiceName:   i.transport.serviceName,
 			TransportName: TransportName,
 			Meter:         i.transport.meter,
 			Logger:        i.logger,
 			Mode:          i.tlsMode,
 		})
+	}
+
+	if !i.disableHTTP2 {
+		hasReadTimeout := i.server.ReadHeaderTimeout > 0 || i.server.ReadTimeout > 0
+		listener = wrapH2Listener(listener, hasReadTimeout)
 	}
 
 	if err := i.server.Serve(listener); err != nil {
@@ -510,10 +519,67 @@ func (i *Inbound) start() error {
 	return nil
 }
 
+// withHTTP2ALPN returns a TLS configuration advertising "h2" over ALPN, always
+// ranked below "http/1.1".
+//
+// Go's TLS server picks the first of its own protocols that the client also
+// offers, so whichever of the two is listed first decides the protocol for any
+// client offering both. Offering "h2" does not mean a client can speak it over
+// TLS: the HTTP/1.1 outbound of this package advertises both yet always speaks
+// HTTP/1.1, and answering it in HTTP/2 breaks the connection. Ranking
+// "http/1.1" first protects those peers, while clients offering only "h2" still
+// match it. Clients using HTTP/2 with prior knowledge send no ALPN at all and
+// are handled by tlsPriorKnowledgeConn instead.
+//
+// An "h2"-first configuration is therefore rewritten rather than honored. The
+// relative order of every other protocol is preserved.
+func withHTTP2ALPN(config *tls.Config) *tls.Config {
+	h2Index := slices.Index(config.NextProtos, http2NextProtoTLS)
+	http11Index := slices.Index(config.NextProtos, http11NextProtoTLS)
+
+	// "http/1.1" already outranks "h2", nothing to do.
+	if h2Index >= 0 && http11Index >= 0 && http11Index < h2Index {
+		return config
+	}
+
+	// Clone leaves the caller's config untouched, but it copies the NextProtos
+	// slice header, so build a fresh slice rather than appending in place.
+	newConfig := config.Clone()
+
+	if h2Index < 0 {
+		// "h2" is ours to add, so it goes last and outranks nothing.
+		protos := make([]string, 0, len(config.NextProtos)+2)
+		protos = append(protos, config.NextProtos...)
+		if http11Index < 0 {
+			protos = append(protos, http11NextProtoTLS)
+		}
+		newConfig.NextProtos = append(protos, http2NextProtoTLS)
+		return newConfig
+	}
+
+	// Move, or add, "http/1.1" immediately before the configured "h2".
+	protos := make([]string, 0, len(config.NextProtos)+1)
+	for _, proto := range config.NextProtos {
+		switch proto {
+		case http11NextProtoTLS:
+			// Re-inserted below, immediately before "h2".
+		case http2NextProtoTLS:
+			if !slices.Contains(protos, http11NextProtoTLS) {
+				protos = append(protos, http11NextProtoTLS)
+			}
+			protos = append(protos, proto)
+		default:
+			protos = append(protos, proto)
+		}
+	}
+	newConfig.NextProtos = protos
+	return newConfig
+}
+
 // h2cIdleTimeout returns how long h2c connections may stay idle, if the
 // HTTP/2 shutdown helper closes them once idle, gracefully, or 0: as long as
-// x/net/http2 lets them, IdleTimeout or else ReadTimeout, if the inbound
-// serves h2c with the helper. The helper is not given TLS connections.
+// net/http lets them, IdleTimeout or else ReadTimeout, if the inbound serves
+// h2c with the helper. The helper is not given TLS connections.
 func (i *Inbound) h2cIdleTimeout() time.Duration {
 	if i.disableHTTP2 || i.disableHTTP2ShutdownHelper || i.tlsMode != yarpctls.Disabled {
 		return 0

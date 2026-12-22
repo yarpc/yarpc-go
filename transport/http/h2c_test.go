@@ -21,16 +21,15 @@
 package http
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -68,8 +67,16 @@ func TestBufferedH2CRoundTrip(t *testing.T) {
 				_, err = w.Write(data)
 				assert.NoError(t, err)
 			})
-			server := httptest.NewUnstartedServer(newBufferedH2CHandler(handler, &http2.Server{}, nil))
+			server := httptest.NewUnstartedServer(handler)
+			var protos http.Protocols
+			protos.SetHTTP1(true)
+			if tt.http2 {
+				protos.SetHTTP2(true)
+				protos.SetUnencryptedHTTP2(true)
+			}
+			server.Config.Protocols = &protos
 			server.EnableHTTP2 = tt.http2
+			server.Listener = wrapH2Listener(server.Listener, false)
 			if tt.tls {
 				server.StartTLS()
 			} else {
@@ -118,134 +125,217 @@ func TestBufferedH2CRoundTrip(t *testing.T) {
 	}
 }
 
-func TestBufferedH2CUpgrade(t *testing.T) {
-	// Send the upgrade body, client preface and a PING in a single write.
-	// Hijack's reader may already contain bytes from the HTTP/2 connection;
-	// replacing that reader would lose them.
-	body := "body received before hijacking"
-	server := httptest.NewServer(newBufferedH2CHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, err := io.Copy(w, r.Body)
-		assert.NoError(t, err)
-	}), &http2.Server{}, nil))
-	t.Cleanup(server.Close)
-	conn, err := net.Dial("tcp", strings.TrimPrefix(server.URL, "http://"))
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, conn.Close()) })
-	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
-
-	var request bytes.Buffer
-	fmt.Fprintf(&request, "POST / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: \r\nContent-Length: %d\r\n\r\n%s", len(body), body)
-	request.WriteString(http2.ClientPreface)
-	frames := http2.NewFramer(&request, nil)
-	require.NoError(t, frames.WriteSettings())
-	ping := [8]byte{1, 2, 3, 4, 5, 6, 7, 8}
-	require.NoError(t, frames.WritePing(false, ping))
-	_, err = conn.Write(request.Bytes())
-	require.NoError(t, err)
-
-	reader := bufio.NewReader(conn)
-	response, err := http.ReadResponse(reader, &http.Request{Method: http.MethodPost})
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusSwitchingProtocols, response.StatusCode)
-	framer := http2.NewFramer(conn, reader)
-	var received bytes.Buffer
-	var streamEnded, pingAck bool
-	for !streamEnded || !pingAck {
-		frame, err := framer.ReadFrame()
-		require.NoError(t, err)
-		switch frame := frame.(type) {
-		case *http2.SettingsFrame:
-			if !frame.IsAck() {
-				require.NoError(t, framer.WriteSettingsAck())
-			}
-		case *http2.DataFrame:
-			require.EqualValues(t, 1, frame.StreamID)
-			received.Write(frame.Data())
-			streamEnded = frame.StreamEnded()
-		case *http2.PingFrame:
-			if frame.IsAck() {
-				assert.Equal(t, ping, frame.Data)
-				pingAck = true
-			}
-		}
-	}
-	assert.Equal(t, body, received.String())
+type fakeCloseWriteConn struct {
+	net.Conn
+	closeWriteCalled bool
+	closeWriteErr    error
 }
 
-// hijackWriter is an [http.ResponseWriter] that hijacks conn, or fails with
-// err.
-type hijackWriter struct {
-	http.ResponseWriter
-	conn net.Conn
-	err  error
+func (c *fakeCloseWriteConn) CloseWrite() error {
+	c.closeWriteCalled = true
+	return c.closeWriteErr
 }
 
-func (w *hijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	if w.err != nil {
-		return nil, nil, w.err
-	}
-	return w.conn, bufio.NewReadWriter(bufio.NewReader(w.conn), bufio.NewWriter(w.conn)), nil
+type fakeTLSConn struct {
+	net.Conn
+	state tls.ConnectionState
 }
 
-func TestServeH2CPriorKnowledge(t *testing.T) {
-	errHijack := errors.New("great sadness")
-	notCalled := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		t.Error("must not serve requests")
-	})
+func (c *fakeTLSConn) ConnectionState() tls.ConnectionState {
+	return c.state
+}
 
-	t.Run("not hijackable", func(t *testing.T) {
-		w := httptest.NewRecorder()
-		serveH2CPriorKnowledge(w, httptest.NewRequest("PRI", "*", nil), &http2.Server{}, nil, notCalled)
-		assert.Empty(t, w.Body.String())
-	})
-
-	t.Run("hijack fails", func(t *testing.T) {
-		w := &hijackWriter{ResponseWriter: httptest.NewRecorder(), err: errHijack}
-		serveH2CPriorKnowledge(w, httptest.NewRequest("PRI", "*", nil), &http2.Server{}, nil, notCalled)
-	})
-
-	t.Run("not the client preface", func(t *testing.T) {
+func TestH2ReadBufferConn(t *testing.T) {
+	t.Run("activates buffering only after full preface", func(t *testing.T) {
 		server, client := net.Pipe()
-		go func() { _, _ = client.Write([]byte("XX\r\n\r\n")) }()
-		w := &hijackWriter{ResponseWriter: httptest.NewRecorder(), conn: server}
-		serveH2CPriorKnowledge(w, httptest.NewRequest("PRI", "*", nil), &http2.Server{}, nil, notCalled)
-		_, err := client.Read(make([]byte, 1))
-		assert.ErrorIs(t, err, io.EOF, "must close the connection")
-	})
+		t.Cleanup(func() { _ = server.Close(); _ = client.Close() })
 
-	t.Run("outside an http.Server", func(t *testing.T) {
-		server, client := net.Pipe()
-		t.Cleanup(func() { _ = client.Close() })
-		w := &hijackWriter{ResponseWriter: httptest.NewRecorder(), conn: server}
-		served := make(chan struct{})
+		c := &h2ReadBufferConn{Conn: server}
 		go func() {
-			defer close(served)
-			serveH2CPriorKnowledge(w, httptest.NewRequest("PRI", "*", nil), &http2.Server{}, nil, notCalled)
+			_, _ = io.WriteString(client, http2ClientPreface[:14])
+			_, _ = io.WriteString(client, http2ClientPreface[14:])
+			_, _ = io.WriteString(client, "after-preface")
 		}()
 
-		var preface bytes.Buffer
-		preface.WriteString("SM\r\n\r\n")
-		require.NoError(t, http2.NewFramer(&preface, nil).WriteSettings())
-		go func() { _, _ = client.Write(preface.Bytes()) }()
-		f, err := http2.NewFramer(nil, client).ReadFrame()
+		buf := make([]byte, 14)
+		_, err := io.ReadFull(c, buf)
 		require.NoError(t, err)
-		assert.IsType(t, &http2.SettingsFrame{}, f, "must serve HTTP/2")
+		assert.Equal(t, http2ClientPreface[:14], string(buf))
+		assert.Nil(t, c.reader, "must not allocate reader before full preface")
 
-		require.NoError(t, client.Close())
-		select {
-		case <-served:
-		case <-time.After(5 * time.Second):
-			t.Fatal("must stop serving once the client closes")
-		}
+		rest := make([]byte, len(http2ClientPreface)-14)
+		_, err = io.ReadFull(c, rest)
+		require.NoError(t, err)
+		assert.Equal(t, http2ClientPreface[14:], string(rest))
+		assert.NotNil(t, c.reader, "must allocate reader once full preface matched")
+
+		after := make([]byte, len("after-preface"))
+		_, err = io.ReadFull(c, after)
+		require.NoError(t, err)
+		assert.Equal(t, "after-preface", string(after))
+	})
+
+	t.Run("http1 bypasses buffering", func(t *testing.T) {
+		server, client := net.Pipe()
+		t.Cleanup(func() { _ = server.Close(); _ = client.Close() })
+
+		c := &h2ReadBufferConn{Conn: server}
+		go func() {
+			_, _ = io.WriteString(client, "GET / HTTP/1.1\r\n")
+			_, _ = io.WriteString(client, "Host: localhost\r\n\r\n")
+		}()
+
+		buf := make([]byte, 16)
+		_, err := io.ReadFull(c, buf)
+		require.NoError(t, err)
+		assert.True(t, c.passthrough)
+		assert.Nil(t, c.reader)
+
+		more := make([]byte, len("Host: localhost\r\n\r\n"))
+		_, err = io.ReadFull(c, more)
+		require.NoError(t, err)
+		assert.Equal(t, "Host: localhost\r\n\r\n", string(more))
+	})
+
+	t.Run("CloseWrite forwarding", func(t *testing.T) {
+		server, client := net.Pipe()
+		t.Cleanup(func() { _ = server.Close(); _ = client.Close() })
+
+		assert.NoError(t, (&h2ReadBufferConn{Conn: server}).CloseWrite())
+
+		errCW := errors.New("close write failed")
+		fc := &fakeCloseWriteConn{Conn: server, closeWriteErr: errCW}
+		assert.ErrorIs(t, (&h2ReadBufferConn{Conn: fc}).CloseWrite(), errCW)
+		assert.True(t, fc.closeWriteCalled)
 	})
 }
 
-func TestH2CReadBufferWriterHijackFails(t *testing.T) {
-	errHijack := errors.New("great sadness")
-	w := &h2cReadBufferWriter{
-		ResponseWriter: httptest.NewRecorder(),
-		Hijacker:       &hijackWriter{err: errHijack},
-	}
-	_, _, err := w.Hijack()
-	assert.ErrorIs(t, err, errHijack)
+func TestTLSPriorKnowledgeConn(t *testing.T) {
+	t.Run("matches split HTTP/2 preface and replays bytes", func(t *testing.T) {
+		server, client := net.Pipe()
+		t.Cleanup(func() { _ = server.Close(); _ = client.Close() })
+
+		fc := &fakeTLSConn{Conn: server, state: tls.ConnectionState{HandshakeComplete: true}}
+		c := &tlsPriorKnowledgeConn{Conn: fc, cs: fc}
+
+		go func() {
+			_, _ = io.WriteString(client, http2ClientPreface[:10])
+			_, _ = io.WriteString(client, http2ClientPreface[10:])
+			_, _ = io.WriteString(client, "payload")
+		}()
+
+		require.NoError(t, c.HandshakeContext(context.Background()))
+		assert.Equal(t, http2NextProtoTLS, c.ConnectionState().NegotiatedProtocol)
+
+		got := make([]byte, len(http2ClientPreface)+len("payload"))
+		_, err := io.ReadFull(c, got)
+		require.NoError(t, err)
+		assert.Equal(t, http2ClientPreface+"payload", string(got))
+	})
+
+	t.Run("HTTP/1.1 without ALPN replays peeked bytes without setting h2", func(t *testing.T) {
+		server, client := net.Pipe()
+		t.Cleanup(func() { _ = server.Close(); _ = client.Close() })
+
+		fc := &fakeTLSConn{Conn: server, state: tls.ConnectionState{HandshakeComplete: true}}
+		c := &tlsPriorKnowledgeConn{Conn: fc, cs: fc}
+
+		go func() {
+			_, _ = io.WriteString(client, "GET /health HTTP/1.1\r\n\r\n")
+		}()
+
+		require.NoError(t, c.HandshakeContext(context.Background()))
+		assert.Empty(t, c.ConnectionState().NegotiatedProtocol)
+
+		// Read in small chunks to exercise partial peeked replay.
+		var out bytes.Buffer
+		buf := make([]byte, 7)
+		for out.Len() < len("GET /health HTTP/1.1\r\n\r\n") {
+			n, err := c.Read(buf)
+			require.NoError(t, err)
+			out.Write(buf[:n])
+		}
+		assert.Equal(t, "GET /health HTTP/1.1\r\n\r\n", out.String())
+	})
+
+	t.Run("early EOF defers error to Read", func(t *testing.T) {
+		server, client := net.Pipe()
+		t.Cleanup(func() { _ = server.Close() })
+		require.NoError(t, client.Close())
+
+		fc := &fakeTLSConn{Conn: server}
+		c := &tlsPriorKnowledgeConn{Conn: fc, cs: fc}
+		require.NoError(t, c.HandshakeContext(context.Background()))
+		assert.Empty(t, c.ConnectionState().NegotiatedProtocol)
+
+		_, err := c.Read(make([]byte, 8))
+		assert.ErrorIs(t, err, io.EOF)
+	})
+
+	t.Run("write-only deadline timeout does not poison Read", func(t *testing.T) {
+		server, client := net.Pipe()
+		t.Cleanup(func() { _ = server.Close(); _ = client.Close() })
+		require.NoError(t, server.SetReadDeadline(time.Now().Add(-time.Second)))
+
+		fc := &fakeTLSConn{Conn: server}
+		c := &tlsPriorKnowledgeConn{Conn: fc, cs: fc, hasReadTimeout: false}
+		require.NoError(t, c.HandshakeContext(context.Background()))
+
+		require.NoError(t, server.SetReadDeadline(time.Time{}))
+		go func() { _, _ = io.WriteString(client, "hi") }()
+		buf := make([]byte, 2)
+		_, err := io.ReadFull(c, buf)
+		require.NoError(t, err)
+		assert.Equal(t, "hi", string(buf))
+	})
+
+	t.Run("read timeout preserves deadline error", func(t *testing.T) {
+		server, client := net.Pipe()
+		t.Cleanup(func() { _ = server.Close(); _ = client.Close() })
+		require.NoError(t, server.SetReadDeadline(time.Now().Add(-time.Second)))
+
+		fc := &fakeTLSConn{Conn: server}
+		c := &tlsPriorKnowledgeConn{Conn: fc, cs: fc, hasReadTimeout: true}
+		require.NoError(t, c.HandshakeContext(context.Background()))
+
+		_, err := c.Read(make([]byte, 8))
+		assert.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	})
+
+	t.Run("context cancellation returns context error", func(t *testing.T) {
+		server, client := net.Pipe()
+		t.Cleanup(func() { _ = server.Close(); _ = client.Close() })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(10 * time.Millisecond)
+			cancel()
+		}()
+
+		fc := &fakeTLSConn{Conn: server}
+		c := &tlsPriorKnowledgeConn{Conn: fc, cs: fc}
+		assert.ErrorIs(t, c.HandshakeContext(ctx), context.Canceled)
+	})
+
+	t.Run("CloseWrite forwarding", func(t *testing.T) {
+		server, client := net.Pipe()
+		t.Cleanup(func() { _ = server.Close(); _ = client.Close() })
+
+		fc := &fakeTLSConn{Conn: server}
+		assert.NoError(t, (&tlsPriorKnowledgeConn{Conn: fc, cs: fc}).CloseWrite())
+
+		errCW := errors.New("close write failed")
+		cw := &fakeCloseWriteConn{Conn: server, closeWriteErr: errCW}
+		assert.ErrorIs(t, (&tlsPriorKnowledgeConn{Conn: cw, cs: fc}).CloseWrite(), errCW)
+		assert.True(t, cw.closeWriteCalled)
+	})
+}
+
+func TestInitHTTP2WithoutIdleCloseError(t *testing.T) {
+	srv := &http.Server{IdleTimeout: 30 * time.Second}
+	require.NoError(t, srv.Close())
+
+	err := initHTTP2WithoutIdleClose(srv)
+	assert.ErrorIs(t, err, http.ErrServerClosed)
+	assert.Equal(t, 30*time.Second, srv.IdleTimeout, "IdleTimeout must be restored on error")
 }
