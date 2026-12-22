@@ -27,6 +27,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/net/metrics"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -349,4 +350,36 @@ func TestPool_StartMonitor(t *testing.T) {
 		p.StartMonitor()
 		assert.False(t, p.monitorStarted.Load())
 	})
+}
+
+func liveRejected(root *metrics.Root, transport string) int64 {
+	for _, c := range root.Snapshot().Counters {
+		if c.Name == "conn_pool_live_config_rejected_total" && c.Tags["transport"] == transport {
+			return c.Value
+		}
+	}
+	return -1
+}
+
+func TestConfigResolver_CountsRejectionOncePerStreak(t *testing.T) {
+	root := metrics.New()
+	var overlay atomic.Pointer[Override]
+	overlay.Store(&Override{MaxConnections: 8})
+	r := NewConfigResolver(baseConfig(), func() Override { return *overlay.Load() }, nil, "http2", "peer").
+		WithMetrics(NewMetrics(MetricsParams{Meter: root.Scope(), Transport: "http2"}))
+
+	r.Get()
+	assert.EqualValues(t, 0, liveRejected(root, "http2"), "a valid overlay is not counted")
+
+	overlay.Store(&Override{MinConnections: 20}) // min above max once merged
+	for range 5 {
+		r.Get()
+	}
+	assert.EqualValues(t, 1, liveRejected(root, "http2"), "counted once per invalid streak, not on every call")
+
+	overlay.Store(&Override{MaxConnections: 9})
+	r.Get()
+	overlay.Store(&Override{MinConnections: 20})
+	r.Get()
+	assert.EqualValues(t, 2, liveRejected(root, "http2"), "recovery re-arms the count for the next streak")
 }

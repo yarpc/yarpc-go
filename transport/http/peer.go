@@ -117,7 +117,7 @@ func newPeerWithPool(addr string, t *Transport, startupPool connpool.Config, pro
 		released:              make(chan struct{}),
 		timer:                 timer,
 		innocentUntilUnixNano: atomic.NewInt64(0),
-		poolConfig:            connpool.NewConfigResolver(startupPool, provider.toOverrideFunc(), t.logger, "http2", addr),
+		poolConfig:            connpool.NewConfigResolver(startupPool, provider.toOverrideFunc(), t.logger, "http2", addr).WithMetrics(t.h2PoolMetrics),
 	}
 }
 

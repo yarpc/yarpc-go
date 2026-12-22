@@ -127,6 +127,7 @@ func (p *grpcPeer) livePoolCfg() connpool.Config {
 		// Warn once per invalid streak. livePoolCfg runs on every RPC
 		// scale-up and monitor tick; logging each time would flood.
 		if p.invalidLiveWarned.CompareAndSwap(false, true) {
+			p.t.metrics.IncLiveConfigRejected()
 			p.t.options.logger.Warn("grpc: ignoring invalid live connection pool config",
 				zap.String("peer", p.HostPort()),
 				zap.Error(err))
