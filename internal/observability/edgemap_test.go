@@ -22,177 +22,198 @@ package observability
 
 import (
 	"fmt"
+	"hash/maphash"
+	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// lookup inspects existing edges in tests without creating or promoting them.
+// lookup returns the edge for key, or nil. For tests.
 func (m *edgeMap) lookup(key []byte) *edge {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.dirty[string(key)]
+	t := m.table.Load()
+	if t == nil {
+		return nil
+	}
+	return t.find(key, maphash.Bytes(t.seed, key))
+}
+
+// newTestEdge returns a create function that counts its calls.
+func newTestEdge(calls *int) func() *edge {
+	return func() *edge {
+		*calls++
+		return &edge{}
+	}
 }
 
 func TestEdgeMapGetOrCreate(t *testing.T) {
-	var m edgeMap
-	creates := 0
-	create := func() *edge {
-		creates++
-		return &edge{}
-	}
+	var m edgeMap // the zero value works without init
+	var calls int
 
-	first := m.getOrCreate([]byte("a"), create)
+	first := m.getOrCreate([]byte("a"), newTestEdge(&calls))
 	require.NotNil(t, first)
-	assert.Equal(t, 1, creates)
+	assert.Same(t, first, m.getOrCreate([]byte("a"), newTestEdge(&calls)), "found again")
+	assert.Equal(t, 1, calls)
 
-	assert.Same(t, first, m.lookup([]byte("a")))
-	assert.Nil(t, m.loadSnapshot([]byte("a")), "not promoted yet")
-
-	// Looking it up again hits the dirty map, which counts as a miss. With one
-	// edge, one miss is enough to promote.
-	assert.Same(t, first, m.getOrCreate([]byte("a"), create))
-	assert.Equal(t, 1, creates, "create must run once per key")
-	assert.Same(t, first, m.loadSnapshot([]byte("a")), "promoted")
-
-	// A second edge is not in the snapshot until enough misses accumulate.
-	second := m.getOrCreate([]byte("b"), create)
-	require.NotSame(t, first, second)
-	assert.Equal(t, 2, creates)
-	assert.Len(t, m.dirty, 2)
-	assert.Nil(t, m.loadSnapshot([]byte("b")))
-	assert.Same(t, second, m.getOrCreate([]byte("b"), create)) // miss 1 of 2
-
-	// Snapshot hits must not trigger an early copy of the map.
-	for i := 0; i < 10; i++ {
-		assert.Same(t, first, m.getOrCreate([]byte("a"), create))
-	}
-	assert.Equal(t, 1, m.misses)
-	assert.Nil(t, m.loadSnapshot([]byte("b")))
-	assert.Same(t, second, m.getOrCreate([]byte("b"), create)) // miss 2 of 2
-	assert.Same(t, second, m.loadSnapshot([]byte("b")), "promoted")
-	assert.Same(t, first, m.loadSnapshot([]byte("a")), "old edges stay in the new snapshot")
-	assert.Equal(t, 2, creates)
+	second := m.getOrCreate([]byte("b"), newTestEdge(&calls))
+	assert.NotSame(t, first, second)
+	assert.Same(t, second, m.getOrCreate([]byte("b"), newTestEdge(&calls)))
+	assert.Equal(t, 2, calls)
 }
 
-func TestEdgeMapSnapshotIsImmutable(t *testing.T) {
+func TestEdgeMapInit(t *testing.T) {
 	var m edgeMap
-	a := m.getOrCreate([]byte("a"), func() *edge { return &edge{} })
-	m.getOrCreate([]byte("a"), nil) // promote
-	old := *m.read.Load()
-	require.Len(t, old, 1)
+	m.init(10)
+	tab := m.table.Load()
+	require.NotNil(t, tab)
+	assert.Len(t, tab.slots, 32, "room for 10 edges at half load")
+	assert.Len(t, tab.arena, 10*_edgeKeyBytesHint)
 
-	m.getOrCreate([]byte("b"), func() *edge { return &edge{} })
-	m.getOrCreate([]byte("b"), nil)
-	m.getOrCreate([]byte("b"), nil) // promote again
-
-	assert.Len(t, old, 1, "a published snapshot must never change")
-	assert.Same(t, a, old["a"])
-	assert.Len(t, *m.read.Load(), 2)
-}
-
-func TestEdgeMapDelayedMiss(t *testing.T) {
-	var m edgeMap
-	a := m.getOrCreate([]byte("a"), func() *edge { return &edge{} })
-	require.Nil(t, m.loadSnapshot([]byte("a")))
-	m.getOrCreate([]byte("a"), nil) // Another caller promotes before we lock.
-	m.getOrCreate([]byte("b"), func() *edge { return &edge{} })
-	m.getOrCreate([]byte("b"), nil) // miss 1 of 2
-
-	// Resume the original lookup on the slow path after the snapshot changed.
-	assert.Same(t, a, m.getOrCreateSlow([]byte("a"), nil))
-	assert.Equal(t, 1, m.misses, "a delayed snapshot hit must not count as a miss")
-	assert.Nil(t, m.loadSnapshot([]byte("b")), "must not promote early")
+	m.init(10)
+	assert.Same(t, tab, m.table.Load(), "init twice keeps the table")
 }
 
 func TestEdgeMapCopiesKey(t *testing.T) {
 	var m edgeMap
+	var calls int
 	key := []byte("a")
-	a := m.getOrCreate(key, func() *edge { return &edge{} })
+	e := m.getOrCreate(key, newTestEdge(&calls))
 	key[0] = 'b'
-	b := m.getOrCreate(key, func() *edge { return &edge{} })
-	require.NotSame(t, a, b)
+	assert.Same(t, e, m.getOrCreate([]byte("a"), newTestEdge(&calls)))
+	assert.Equal(t, 1, calls)
+}
 
-	for i := 0; i < 3; i++ {
-		assert.Same(t, a, m.getOrCreate([]byte("a"), nil))
-		assert.Same(t, b, m.getOrCreate([]byte("b"), nil))
+func TestEdgeMapGrows(t *testing.T) {
+	var m edgeMap
+	m.init(2)
+	var calls int
+	edges := make(map[string]*edge)
+	tables := make(map[*edgeTable]map[string]*edge) // what each table held when replaced
+	for i := 0; i < 1000; i++ {
+		before := m.table.Load()
+		k := fmt.Sprintf("key-%d-%s", i, strings.Repeat("x", i%300))
+		edges[k] = m.getOrCreate([]byte(k), newTestEdge(&calls))
+		if after := m.table.Load(); after != before {
+			held := make(map[string]*edge, len(edges)-1)
+			for kk, e := range edges {
+				if kk != k {
+					held[kk] = e
+				}
+			}
+			tables[before] = held
+		}
 	}
+	assert.Equal(t, 1000, calls)
+	assert.NotEmpty(t, tables, "the table grew")
+	for k, e := range edges {
+		assert.Same(t, e, m.getOrCreate([]byte(k), newTestEdge(&calls)), k)
+	}
+	assert.Equal(t, 1000, calls, "no edge created twice")
+
+	// A replaced table still answers for what it held, for readers that
+	// loaded it before it was replaced.
+	for tab, held := range tables {
+		for k, e := range held {
+			assert.Same(t, e, tab.find([]byte(k), maphash.String(tab.seed, k)), k)
+		}
+	}
+
+	tab := m.table.Load()
+	assert.LessOrEqual(t, 2*tab.used, len(tab.slots), "at most half full")
+	assert.LessOrEqual(t, tab.arenaUsed, len(tab.arena))
+}
+
+func TestEdgeMapIndependentGrowth(t *testing.T) {
+	var m edgeMap
+	m.init(4)
+	var calls int
+	initial := m.table.Load()
+	k := []byte(strings.Repeat("k", len(initial.arena)+1))
+	e := m.getOrCreate(k, newTestEdge(&calls))
+	long := m.table.Load()
+	require.Len(t, long.slots, len(initial.slots), "long keys need bytes, not more slots")
+	for i := 0; i < 4; i++ {
+		m.getOrCreate([]byte{byte(i)}, newTestEdge(&calls))
+	}
+	grown := m.table.Load()
+	assert.Greater(t, len(grown.slots), len(long.slots))
+	assert.Len(t, grown.arena, len(long.arena), "slot growth must not inflate the key arena")
+	assert.Same(t, e, m.lookup(k))
+}
+
+func TestEdgeTableHashCollision(t *testing.T) {
+	tab := newEdgeTable(maphash.MakeSeed(), 4, 16)
+	h := tab.mask // start at the last slot and wrap around
+	a, b := &edge{}, &edge{}
+	tab.insert([]byte("one"), h, a)
+	tab.insert([]byte("two"), h, b)
+	assert.Same(t, a, tab.find([]byte("one"), h))
+	assert.Same(t, b, tab.find([]byte("two"), h))
+	assert.Nil(t, tab.find([]byte("six"), h))
 }
 
 func TestEdgeMapConcurrent(t *testing.T) {
 	const (
 		goroutines = 32
-		keys       = 200
-		rounds     = 50
+		keys       = 500
 	)
-
 	var (
 		m       edgeMap
-		creates atomic.Int64
+		mu      sync.Mutex
+		created = make(map[string]int)
 		wg      sync.WaitGroup
-		seen    [keys]atomic.Pointer[edge]
+		got     [goroutines][keys]*edge
 	)
+	m.init(4) // grow while readers run
 	for g := 0; g < goroutines; g++ {
 		wg.Add(1)
 		go func(g int) {
 			defer wg.Done()
-			for r := 0; r < rounds; r++ {
-				for i := 0; i < keys; i++ {
-					k := (i + g) % keys
-					key := []byte(fmt.Sprintf("key-%d", k))
-					e := m.getOrCreate(key, func() *edge {
-						creates.Add(1)
-						return &edge{}
-					})
-					if !seen[k].CompareAndSwap(nil, e) {
-						assert.Same(t, seen[k].Load(), e, "every caller must see the same edge for %d", k)
-					}
-				}
+			for i := 0; i < keys; i++ {
+				k := fmt.Sprintf("key-%d", (i+g*7)%keys)
+				got[g][(i+g*7)%keys] = m.getOrCreate([]byte(k), func() *edge {
+					mu.Lock()
+					created[k]++
+					mu.Unlock()
+					return &edge{}
+				})
 			}
 		}(g)
 	}
 	wg.Wait()
-
-	assert.EqualValues(t, keys, creates.Load(), "each key is created exactly once")
-	assert.Len(t, m.dirty, keys)
-	for k := 0; k < keys; k++ {
-		assert.Same(t, seen[k].Load(), m.getOrCreate([]byte(fmt.Sprintf("key-%d", k)), nil))
+	assert.Len(t, created, keys)
+	for k, n := range created {
+		assert.Equal(t, 1, n, "%s created more than once", k)
+	}
+	for g := 1; g < goroutines; g++ {
+		for i := 0; i < keys; i++ {
+			assert.Same(t, got[0][i], got[g][i])
+		}
 	}
 }
 
 func TestEdgeMapGetOrCreateDoesNotAllocate(t *testing.T) {
 	var m edgeMap
-	key := []byte("some-edge-key\x00with\x00several\x00parts")
+	m.init(8)
+	key := []byte("caller\x00service\x00procedure")
 	m.getOrCreate(key, func() *edge { return &edge{} })
-	m.getOrCreate(key, nil) // promote
-	require.NotNil(t, m.loadSnapshot(key))
-
 	allocs := testing.AllocsPerRun(100, func() {
-		if m.getOrCreate(key, nil) == nil {
-			t.Fatal("edge went missing")
-		}
+		m.getOrCreate(key, nil)
 	})
-	assert.Zero(t, allocs, "the hit path must not allocate")
+	assert.Zero(t, allocs)
 }
 
-// BenchmarkEdgeMapGetOrCreate measures the cost of finding a hot edge from many
-// cores, which is what every call does.
 func BenchmarkEdgeMapGetOrCreate(b *testing.B) {
 	var m edgeMap
-	key := []byte("caller\x00service\x00tchannel\x00thrift\x00Svc::method\x00rk\x00rd\x00inbound\x00unary")
-	e := &edge{}
-	m.getOrCreate(key, func() *edge { return e })
-	m.getOrCreate(key, nil) // promote
-
+	m.init(8)
+	key := []byte("caller\x00service\x00procedure")
+	m.getOrCreate(key, func() *edge { return &edge{} })
 	b.ReportAllocs()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			if m.getOrCreate(key, nil) != e {
-				b.Fatal("edge went missing")
-			}
+			m.getOrCreate(key, nil)
 		}
 	})
 }
