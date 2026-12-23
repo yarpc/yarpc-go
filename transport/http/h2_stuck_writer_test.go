@@ -24,9 +24,6 @@ import (
 	"context"
 	"net"
 	"net/http"
-	"reflect"
-	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -35,7 +32,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/yarpc/transport/internal/connpool"
-	"golang.org/x/net/http2"
 )
 
 // gateConn is a connection whose writes can be made to block, as writes to a
@@ -68,7 +64,7 @@ func (c *gateConn) Close() error {
 // is stuck: the peer stopped reading, and a request sent after that holds
 // x/net's write mutex, which every State call waits for, until the connection
 // is closed. It must be called after h2Timings.
-func stuckWriterConn(t *testing.T) (*rawH2Server, *connpool.Pool[*http2.ClientConn], *connpool.Wrapper[*http2.ClientConn]) {
+func stuckWriterConn(t *testing.T) (*rawH2Server, *connpool.Pool[*h2ClientConn], *connpool.Wrapper[*h2ClientConn]) {
 	t.Helper()
 	s := newRawH2Server(t)
 	var dialed atomic.Pointer[gateConn]
@@ -179,16 +175,11 @@ func TestH2ConnSenderTimeoutIsReturnedWhileAWriteIsStuck(t *testing.T) {
 	assert.True(t, w.IsActive(), "a request that timed out is not a reason to evict the connection")
 }
 
-// A write stuck on a connection holds x/net's write mutex, which its state
-// polls wait for under legacy x/net/http2. The watcher must still hear of the
-// connection going away, and exit when the pool stops, even with a write stuck.
+// The watcher must still hear of the connection going away, and exit when the
+// pool stops, even with a write stuck on the connection.
 func TestWatchH2ConnWithAStuckWriteStillHearsOfGoAwayAndOfStop(t *testing.T) {
 	h2Timings(t, 5*time.Millisecond, time.Hour)
 	s, pool, w := stuckWriterConn(t)
-	if !xNetUsesTransportWrap() {
-		require.Eventually(t, pollIsWaitingForState, 5*time.Second, 10*time.Millisecond,
-			"no state poll is waiting for the stuck write")
-	}
 
 	// The stuck request is stream 1: the peer keeps it, and takes no more.
 	require.NoError(t, s.conn(t, 0).goAway(1))
@@ -199,36 +190,13 @@ func TestWatchH2ConnWithAStuckWriteStillHearsOfGoAwayAndOfStop(t *testing.T) {
 	waitStopped(t, w)
 }
 
-// A write stuck on a connection holds x/net's write mutex, which the state poll
-// waits for under legacy x/net/http2, so the poll cannot be what finds out the
-// peer has stopped answering. The ping that does must not wait for the poll: a
-// connection whose peer stopped reading would otherwise stay in the pool,
-// taking calls, until x/net's own health check gave up on it, a read-idle
-// timeout and a ping timeout later.
+// A peer that stops reading while a write is stuck must be retired when the
+// watcher's ping times out, without waiting for the transport's read-idle
+// health check.
 func TestWatchH2ConnWithAStuckWriteRetiresAConnectionThatStopsAnswering(t *testing.T) {
 	h2Timings(t, 5*time.Millisecond, 100*time.Millisecond)
 	_, _, w := stuckWriterConn(t)
-	if !xNetUsesTransportWrap() {
-		require.Eventually(t, pollIsWaitingForState, 5*time.Second, 10*time.Millisecond,
-			"no state poll is waiting for the stuck write")
-	}
 
 	require.Eventually(t, func() bool { return w.GetState() == connpool.StateRetiring },
 		5*time.Second, time.Millisecond, "the connection that stopped answering was not retired")
-}
-
-// xNetUsesTransportWrap reports whether x/net/http2 is built with Go 1.27's
-// net/http.ClientConn wrapper (transport_wrap.go), where ClientConn.State does
-// not acquire x/net's write mutex and therefore never blocks on a stuck write.
-func xNetUsesTransportWrap() bool {
-	_, ok := reflect.TypeOf(http2.ClientConn{}).FieldByName("cc")
-	return ok
-}
-
-// pollIsWaitingForState reports whether a goroutine is blocked in
-// http2.ClientConn.State.
-func pollIsWaitingForState() bool {
-	buf := make([]byte, 1<<20)
-	buf = buf[:runtime.Stack(buf, true)]
-	return strings.Contains(string(buf), "http2.(*ClientConn).State(")
 }
