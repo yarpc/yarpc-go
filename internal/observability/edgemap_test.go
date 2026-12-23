@@ -116,7 +116,7 @@ func TestEdgeMapGrows(t *testing.T) {
 	// loaded it before it was replaced.
 	for tab, held := range tables {
 		for k, e := range held {
-			assert.Same(t, e, tab.find([]byte(k), hashKey(tab, k)), k)
+			assert.Same(t, e, tab.find([]byte(k), maphash.String(tab.seed, k)), k)
 		}
 	}
 
@@ -125,18 +125,33 @@ func TestEdgeMapGrows(t *testing.T) {
 	assert.LessOrEqual(t, tab.arenaUsed, len(tab.arena))
 }
 
-func hashKey(t *edgeTable, k string) uint64 {
-	return maphash.Bytes(t.seed, []byte(k))
+func TestEdgeMapIndependentGrowth(t *testing.T) {
+	var m edgeMap
+	m.init(4)
+	var calls int
+	initial := m.table.Load()
+	k := []byte(strings.Repeat("k", len(initial.arena)+1))
+	e := m.getOrCreate(k, newTestEdge(&calls))
+	long := m.table.Load()
+	require.Len(t, long.slots, len(initial.slots), "long keys need bytes, not more slots")
+	for i := 0; i < 4; i++ {
+		m.getOrCreate([]byte{byte(i)}, newTestEdge(&calls))
+	}
+	grown := m.table.Load()
+	assert.Greater(t, len(grown.slots), len(long.slots))
+	assert.Len(t, grown.arena, len(long.arena), "slot growth must not inflate the key arena")
+	assert.Same(t, e, m.lookup(k))
 }
 
-func TestEdgeMapLongKey(t *testing.T) {
-	var m edgeMap
-	m.init(1)
-	var calls int
-	k := []byte(strings.Repeat("k", 10*_edgeKeyBytesHint))
-	e := m.getOrCreate(k, newTestEdge(&calls))
-	assert.Same(t, e, m.getOrCreate(k, newTestEdge(&calls)))
-	assert.Equal(t, 1, calls)
+func TestEdgeTableHashCollision(t *testing.T) {
+	tab := newEdgeTable(maphash.MakeSeed(), 4, 16)
+	h := tab.mask // start at the last slot and wrap around
+	a, b := &edge{}, &edge{}
+	tab.insert([]byte("one"), h, a)
+	tab.insert([]byte("two"), h, b)
+	assert.Same(t, a, tab.find([]byte("one"), h))
+	assert.Same(t, b, tab.find([]byte("two"), h))
+	assert.Nil(t, tab.find([]byte("six"), h))
 }
 
 func TestEdgeMapConcurrent(t *testing.T) {

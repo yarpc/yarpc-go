@@ -38,9 +38,9 @@ import (
 // New edges are added under mu. The key is copied into the table's arena and
 // the slot is filled, then the slot is published by storing its edge
 // atomically. Readers load the edge first, so they see either an empty slot or
-// a complete one. When the table is half full, or its arena cannot hold the
-// next key, a table twice as large replaces it. A replaced table is never
-// modified again.
+// a complete one. When the slots or key arena run out of room, we publish a
+// replacement and grow only the storage that needs it. A replaced table is
+// never modified again.
 //
 // The zero value is ready to use. It must not be copied after first use.
 type edgeMap struct {
@@ -66,8 +66,8 @@ type edgeTable struct {
 type edgeSlot struct {
 	edge atomic.Pointer[edge] // nil while the slot is free; stored last
 	hash uint64
-	off  uint32 // key position in the arena
-	n    uint32 // key length
+	off  int // key position in the arena
+	n    int // key length
 }
 
 const _edgeKeyBytesHint = 128
@@ -138,7 +138,7 @@ func (m *edgeMap) getOrCreateSlow(key []byte, create func() *edge) *edge {
 	}
 
 	e := create()
-	if 2*(t.used+1) > len(t.slots) || t.arenaUsed+len(key) > len(t.arena) {
+	if t.used == len(t.slots)/2 || len(key) > len(t.arena)-t.arenaUsed {
 		t = t.grow(len(key))
 		t.insert(key, h, e)
 		m.table.Store(t)
@@ -148,13 +148,14 @@ func (m *edgeMap) getOrCreateSlow(key []byte, create func() *edge) *edge {
 	return e
 }
 
-// grow returns a copy of t, twice as large, with room for a key of n bytes.
+// grow returns a copy of t with room for one more key of n bytes.
+// A single long key must not cause the arena to double on every slot resize.
 func (t *edgeTable) grow(n int) *edgeTable {
-	arena := 2 * len(t.arena)
-	for arena < t.arenaUsed+n {
-		arena *= 2
+	arena := len(t.arena)
+	if n > arena-t.arenaUsed {
+		arena = max(2*arena, t.arenaUsed+n)
 	}
-	nt := newEdgeTable(t.seed, len(t.slots), arena)
+	nt := newEdgeTable(t.seed, t.used+1, arena)
 	for i := range t.slots {
 		s := &t.slots[i]
 		if e := s.edge.Load(); e != nil {
@@ -176,8 +177,8 @@ func (t *edgeTable) insert(key []byte, h uint64, e *edge) {
 			continue
 		}
 		s.hash = h
-		s.off = uint32(off)
-		s.n = uint32(len(key))
+		s.off = off
+		s.n = len(key)
 		s.edge.Store(e) // publish
 		t.used++
 		return
