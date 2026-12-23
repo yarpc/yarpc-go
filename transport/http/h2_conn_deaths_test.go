@@ -43,9 +43,6 @@ func TestH2ConnDeathsNilRegistryIsInert(t *testing.T) {
 		d.forget(nil)
 		d.MarkDead(nil)
 	})
-	cc, err := d.GetClientConn(nil, "")
-	assert.Nil(t, cc)
-	assert.ErrorIs(t, err, http2.ErrNoCachedConn)
 }
 
 func TestTransportExposesItsH2ConnDeaths(t *testing.T) {
@@ -53,15 +50,8 @@ func TestTransportExposesItsH2ConnDeaths(t *testing.T) {
 	assert.Nil(t, (&Transport{}).h2ConnDeaths(), "a transport without an h2Transport has none")
 }
 
-func TestH2ConnDeathsNeverHandsOutAConnection(t *testing.T) {
-	cc, err := (&h2ConnDeaths{}).GetClientConn(nil, "example.com:80")
-
-	assert.Nil(t, cc)
-	assert.ErrorIs(t, err, http2.ErrNoCachedConn, "x/net must dial rather than reuse: the peers' pools own the connections")
-}
-
 // dialRaw dials a connection to s through tr, as a peer's pool does.
-func dialRaw(t *testing.T, tr *Transport, s *rawH2Server) *http2.ClientConn {
+func dialRaw(t *testing.T, tr *Transport, s *rawH2Server) *h2ClientConn {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -109,9 +99,7 @@ func TestH2ConnDeathsReportsGoAway(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the GOAWAY was not reported")
 	}
-	// x/net reports the GOAWAY, and only then records it in the connection's
-	// state.
-	require.Eventually(t, func() bool { return cc.State().Closing }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return cc.closing() }, 5*time.Second, time.Millisecond)
 }
 
 func TestH2ConnDeathsReportsABrokenConnection(t *testing.T) {
@@ -138,7 +126,7 @@ func TestH2ConnDeathsWatchOfAConnectionThatIsAlreadyClosed(t *testing.T) {
 	tr := startedTransport(t)
 	cc := dialRaw(t, tr, s)
 	require.NoError(t, cc.Close())
-	require.True(t, cc.State().Closed)
+	require.True(t, cc.closed())
 
 	dead := tr.h2ConnDeaths().watch(cc)
 
@@ -150,7 +138,7 @@ func TestH2ConnDeathsWatchOfAConnectionThatIsAlreadyGoingAway(t *testing.T) {
 	tr := startedTransport(t)
 	cc := dialRaw(t, tr, s)
 	require.NoError(t, s.conn(t, 0).goAway(0))
-	require.Eventually(t, func() bool { return cc.State().Closing }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return cc.closing() }, 5*time.Second, time.Millisecond)
 
 	dead := tr.h2ConnDeaths().watch(cc)
 

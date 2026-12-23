@@ -34,7 +34,6 @@ import (
 	"go.uber.org/yarpc/peer/abstractpeer"
 	"go.uber.org/yarpc/transport/internal/connpool"
 	"go.uber.org/zap"
-	"golang.org/x/net/http2"
 )
 
 type httpPeer struct {
@@ -62,7 +61,7 @@ type httpPeer struct {
 	// It is created lazily (see h2PoolForUse) rather than in newPeer, since
 	// Pool.Start spawns a goroutine and most peers never use HTTP/2. Read via
 	// loadH2Pool.
-	h2Pool stdatomic.Pointer[connpool.Pool[*http2.ClientConn]]
+	h2Pool stdatomic.Pointer[connpool.Pool[*h2ClientConn]]
 
 	// h2PoolMu serializes creating h2Pool. Dials happen in the background, not
 	// under this lock.
@@ -129,7 +128,7 @@ var (
 
 // loadH2Pool returns this peer's HTTP/2 connection pool, or nil if it has not
 // been created yet.
-func (p *httpPeer) loadH2Pool() *connpool.Pool[*http2.ClientConn] {
+func (p *httpPeer) loadH2Pool() *connpool.Pool[*h2ClientConn] {
 	return p.h2Pool.Load()
 }
 
@@ -158,7 +157,7 @@ func (p *httpPeer) h2SenderFor(ctx context.Context, claimStream bool) (sender, e
 	if err != nil {
 		return nil, err
 	}
-	var w *connpool.Wrapper[*http2.ClientConn]
+	var w *connpool.Wrapper[*h2ClientConn]
 	if claimStream {
 		w, err = pool.AcquireStream(ctx)
 	} else {
@@ -179,14 +178,13 @@ func (p *httpPeer) h2SenderFor(ctx context.Context, claimStream bool) (sender, e
 	return &h2ConnSender{
 		wrapper:       w,
 		pool:          pool,
-		observer:      p.transport.h2Observer(w.Conn),
 		streamClaimed: claimStream,
 	}, nil
 }
 
 // h2PoolForUse returns this peer's HTTP/2 connection pool, creating it empty
 // on first use. The pool dials on demand (AcquireConn) or when warmed.
-func (p *httpPeer) h2PoolForUse() (*connpool.Pool[*http2.ClientConn], error) {
+func (p *httpPeer) h2PoolForUse() (*connpool.Pool[*h2ClientConn], error) {
 	if pool := p.loadH2Pool(); pool != nil {
 		return pool, nil
 	}
@@ -214,7 +212,7 @@ func (p *httpPeer) h2PoolForUse() (*connpool.Pool[*http2.ClientConn], error) {
 	pool := connpool.NewPool(
 		context.Background(),
 		p.poolConfig.Get,
-		func(ctx context.Context) (*http2.ClientConn, error) { return p.transport.dialH2Conn(ctx, p.addr) },
+		func(ctx context.Context) (*h2ClientConn, error) { return p.transport.dialH2Conn(ctx, p.addr) },
 		p.transport.logger,
 		p.addr,
 		connpool.NewReporter(p.transport.h2PoolMetrics),
@@ -224,7 +222,7 @@ func (p *httpPeer) h2PoolForUse() (*connpool.Pool[*http2.ClientConn], error) {
 	pool.StreamState = h2StreamState
 	// A new connection is not ready until it answers a ping (see
 	// watchH2Conn), but may still be used if nothing better is available.
-	pool.ReadyNow = func(*http2.ClientConn) bool { return false }
+	pool.ReadyNow = func(*h2ClientConn) bool { return false }
 	// Start with no connections: a failed initial dial in Pool.Start would
 	// cancel the pool permanently. Start cannot fail with a count of 0.
 	_ = pool.Start(0, false)
@@ -297,7 +295,7 @@ func (p *httpPeer) warmH2Pool() {
 //
 // It is started from watchH2Conn once the pool has its first connection, so
 // the monitor's immediate min-fill pass does not race the first dial.
-func (p *httpPeer) startH2Monitor(pool *connpool.Pool[*http2.ClientConn]) {
+func (p *httpPeer) startH2Monitor(pool *connpool.Pool[*h2ClientConn]) {
 	if p.poolConfig.Startup().DynamicScalingEnabled || p.poolConfig.HasProvider() {
 		pool.StartMonitor()
 	}
@@ -341,35 +339,18 @@ func (p *httpPeer) uncountH2ActivePeer() {
 // anything that is not, since http2.ClientConn has no wait-for-state-change.
 // Once the wrapper is cancelled it closes the connection and removes it from
 // the pool, per the OnConnAdded contract.
-func (p *httpPeer) watchH2Conn(w *connpool.Wrapper[*http2.ClientConn]) {
+func (p *httpPeer) watchH2Conn(w *connpool.Wrapper[*h2ClientConn]) {
 	pool := p.loadH2Pool()
 	p.countH2ActivePeer()
 	p.startH2Monitor(pool)
-	obs := p.transport.h2Observer(w.Conn)
-	if obs != nil {
-		// watchH2Conn owns cleanup of the observer so it remains readable
-		// after peer close until the watcher exits.
-		obs.clearOnClose()
-		defer p.transport.forgetH2Observer(w.Conn)
-	}
 	deaths := p.transport.h2ConnDeaths()
-	dead := deaths.watchWithObserver(w.Conn, obs)
+	dead := deaths.watch(w.Conn)
 	defer deaths.forget(w.Conn)
 	pingTimeout := defaultHTTP2PingTimeout
-	seenSettingsFrom := func(st http2.ClientConnState) bool {
-		if obs != nil {
-			return obs.hasSeenSettings()
-		}
-		return st.MaxConcurrentStreams > 0
-	}
-	isClosing := func(st http2.ClientConnState) bool {
-		return st.Closing || (obs != nil && obs.gotGoAway())
-	}
 
-	// Pings and State polls run in their own goroutines: State takes x/net's
-	// write mutex, which a write stuck on an unresponsive peer can hold until
-	// the connection closes, and that must not block this loop. At most one of
-	// each is in flight; both are joined after w.Conn.Close() on exit.
+	// Pings and state polls run in their own goroutines so a blocked ping or
+	// state read never stalls the watch loop. At most one of each is in
+	// flight; both are joined after w.Conn.Close() on exit.
 	type pingResult struct {
 		err          error
 		goAway       bool
@@ -393,12 +374,9 @@ func (p *httpPeer) watchH2Conn(w *connpool.Wrapper[*http2.ClientConn]) {
 		go func() {
 			defer bgWg.Done()
 			err := pingH2Conn(w.Context(), w.Conn, pingTimeout)
-			// Skip State on timeout or cancellation: it may block on the write
-			// mutex and delay retiring past pingTimeout.
 			var goAway, closed, seenSettings bool
 			if err != nil && w.Context().Err() == nil && !errors.Is(err, context.DeadlineExceeded) {
-				st := w.Conn.State()
-				goAway, closed, seenSettings = isClosing(st), st.Closed, seenSettingsFrom(st)
+				goAway, closed, seenSettings = w.Conn.closing(), w.Conn.closed(), w.Conn.seenSettings()
 			}
 			pinged <- pingResult{err: err, goAway: goAway, closed: closed, seenSettings: seenSettings}
 		}()
@@ -408,8 +386,11 @@ func (p *httpPeer) watchH2Conn(w *connpool.Wrapper[*http2.ClientConn]) {
 		bgWg.Add(1)
 		go func() {
 			defer bgWg.Done()
-			st := w.Conn.State()
-			polled <- pollResult{closed: st.Closed, closing: isClosing(st), seenSettings: seenSettingsFrom(st)}
+			polled <- pollResult{
+				closed:       w.Conn.closed(),
+				closing:      w.Conn.closing(),
+				seenSettings: w.Conn.seenSettings(),
+			}
 		}()
 	}
 	ping()
@@ -688,7 +669,7 @@ func (p *httpPeer) sleep(delay time.Duration) (completed bool) {
 // A closed connection is cancelled at once rather than waiting for its
 // in-flight count to drain: nothing on it can make progress, and a caller that
 // never closes a response body would otherwise pin it forever.
-func retireClosedH2ConnState(pool *connpool.Pool[*http2.ClientConn], w *connpool.Wrapper[*http2.ClientConn], closed, seenSettings bool) {
+func retireClosedH2ConnState(pool *connpool.Pool[*h2ClientConn], w *connpool.Wrapper[*h2ClientConn], closed, seenSettings bool) {
 	if !w.EverReady() && (!w.Used() || !seenSettings) {
 		pool.MarkFailed(w, errH2ConnClosed)
 	}
@@ -700,7 +681,7 @@ func retireClosedH2ConnState(pool *connpool.Pool[*http2.ClientConn], w *connpool
 
 // pingH2Conn sends a ping on cc and waits up to timeout for the answer. It
 // returns early, with ctx's error, if ctx is done first.
-func pingH2Conn(ctx context.Context, cc *http2.ClientConn, timeout time.Duration) error {
+func pingH2Conn(ctx context.Context, cc *h2ClientConn, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	return cc.Ping(ctx)
@@ -708,10 +689,14 @@ func pingH2Conn(ctx context.Context, cc *http2.ClientConn, timeout time.Duration
 
 // h2StreamState reports the streams open on an HTTP/2 connection and the
 // requests waiting for a free one because it is at the peer's stream limit.
-func h2StreamState(c *http2.ClientConn) (active, pending int, ok bool) {
-	st := c.State()
-	if st.Closed {
+func h2StreamState(c *h2ClientConn) (active, pending int, ok bool) {
+	if c.closed() {
 		return 0, 0, false
 	}
-	return st.StreamsActive, st.StreamsPending, true
+	active = c.InFlight()
+	total := int(c.inFlight.Load())
+	if total > active {
+		pending = total - active
+	}
+	return active, pending, true
 }

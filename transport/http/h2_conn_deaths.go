@@ -21,28 +21,106 @@
 package http
 
 import (
+	"context"
 	"crypto/tls"
 	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
-
-	"golang.org/x/net/http2"
 )
 
-var _ http2.ClientConnPool = (*h2ConnDeaths)(nil)
+// RFC 9113 HTTP/2 frame type and flag constants parsed by h2FrameObserver.
+const (
+	h2FrameSettings   byte = 0x4
+	h2FrameGoAway     byte = 0x7
+	h2FlagSettingsAck byte = 0x1
+)
+
+// h2ClientConn pairs a Go stdlib *http.ClientConn with its wire-level
+// h2FrameObserver and an atomic in-flight request counter.
+//
+// Using *http.ClientConn directly avoids golang.org/x/net/http2's Go 1.27
+// wrapper mutex while keeping:
+//   - immediate GOAWAY detection while streams are in flight (h2FrameObserver),
+//   - accurate seen-SETTINGS detection before peer SETTINGS arrive (h2FrameObserver),
+//   - lock-free pending-stream accounting for connpool metrics (inFlight - cc.InFlight()).
+type h2ClientConn struct {
+	cc       *http.ClientConn
+	observer *h2FrameObserver
+
+	// inFlight counts requests submitted to this connection (active streams
+	// plus requests waiting for a free stream slot) until their response body
+	// reaches EOF, fails, or closes.
+	inFlight atomic.Int64
+}
+
+func (c *h2ClientConn) Close() error {
+	return c.cc.Close()
+}
+
+func (c *h2ClientConn) Err() error {
+	return c.cc.Err()
+}
+
+func (c *h2ClientConn) Available() int {
+	return c.cc.Available()
+}
+
+func (c *h2ClientConn) InFlight() int {
+	return c.cc.InFlight()
+}
+
+func (c *h2ClientConn) closed() bool {
+	return c.cc.Err() != nil
+}
+
+func (c *h2ClientConn) closing() bool {
+	return c.cc.Err() != nil || (c.observer != nil && c.observer.gotGoAway())
+}
+
+func (c *h2ClientConn) seenSettings() bool {
+	return c.observer != nil && c.observer.hasSeenSettings()
+}
+
+func (c *h2ClientConn) maxConcurrentStreams() int {
+	if c.cc.Err() != nil {
+		return 0
+	}
+	return c.cc.Available() + c.cc.InFlight()
+}
+
+// Ping sends an HTTP/2 PING frame and waits for the peer's ACK or ctx ending.
+// Go 1.27 net/http.ClientConn does not expose an exported Ping method yet, but
+// RoundTrip recognizes Method ":ping" with a nil URL (net/http/clientconn.go).
+func (c *h2ClientConn) Ping(ctx context.Context) error {
+	_, err := c.cc.RoundTrip((&http.Request{Method: ":ping"}).WithContext(ctx))
+	return err
+}
+
+// RoundTrip sends req on the underlying *http.ClientConn while tracking
+// in-flight requests so h2StreamState can report queued requests.
+func (c *h2ClientConn) RoundTrip(req *http.Request) (*http.Response, error) {
+	c.inFlight.Add(1)
+	resp, err := c.cc.RoundTrip(req)
+	if err != nil {
+		c.inFlight.Add(-1)
+		return resp, err
+	}
+	resp.Body = &streamCountBody{
+		ReadCloser: resp.Body,
+		release:    func() { c.inFlight.Add(-1) },
+	}
+	return resp, nil
+}
 
 // h2ConnDeaths notifies connection watchers as soon as an HTTP/2 connection
-// gets GOAWAY or breaks. x/net reports these through ClientConnPool.MarkDead,
-// so it is installed as h2Transport's ConnPool. On Go 1.27+, x/net wraps
-// net/http.ClientConn and only calls MarkDead once a connection is fully
-// closed, so dialH2Conn also attaches an h2FrameObserver that calls MarkDead
-// as soon as a GOAWAY frame is read.
+// gets GOAWAY or breaks. dialH2Conn wires both http.ClientConn.SetStateHook
+// (for closed/broken connections) and h2FrameObserver.setOnGoAway (for GOAWAY
+// while streams are still in flight) to MarkDead.
 //
-// It never hands out connections: h2Transport is only used to create them
-// (see dialH2Conn). All methods are safe on a nil receiver.
+// All methods are safe on a nil receiver.
 type h2ConnDeaths struct {
-	conns sync.Map // *http2.ClientConn -> *h2ConnDeath
+	conns sync.Map // *h2ClientConn -> *h2ConnDeath
 }
 
 type h2ConnDeath struct {
@@ -52,15 +130,9 @@ type h2ConnDeath struct {
 
 func (d *h2ConnDeath) mark() { d.once.Do(func() { close(d.done) }) }
 
-// GetClientConn implements http2.ClientConnPool. There is never a cached
-// connection to return.
-func (*h2ConnDeaths) GetClientConn(*http.Request, string) (*http2.ClientConn, error) {
-	return nil, http2.ErrNoCachedConn
-}
-
-// MarkDead implements http2.ClientConnPool. It runs on the connection's own
-// reader goroutine, so it must not block.
-func (d *h2ConnDeaths) MarkDead(cc *http2.ClientConn) {
+// MarkDead signals any watcher registered for cc. It may run on the
+// connection's reader goroutine or state hook, so it must not block.
+func (d *h2ConnDeaths) MarkDead(cc *h2ClientConn) {
 	if d == nil {
 		return
 	}
@@ -72,30 +144,22 @@ func (d *h2ConnDeaths) MarkDead(cc *http2.ClientConn) {
 // watch returns a channel that is closed once cc is dead (nil, never firing,
 // for a nil receiver). The state is checked after registering, so a death
 // before registration is not missed.
-//
-// One narrow gap remains: x/net calls MarkDead for a GOAWAY before recording
-// it in the connection's state, so a GOAWAY arriving just before registration
-// can be missed. The watcher's state poll catches it within a poll interval.
-func (d *h2ConnDeaths) watch(cc *http2.ClientConn) <-chan struct{} {
-	return d.watchWithObserver(cc, nil)
-}
-
-func (d *h2ConnDeaths) watchWithObserver(cc *http2.ClientConn, obs *h2FrameObserver) <-chan struct{} {
+func (d *h2ConnDeaths) watch(cc *h2ClientConn) <-chan struct{} {
 	if d == nil {
 		return nil
 	}
 	e := &h2ConnDeath{done: make(chan struct{})}
 	d.conns.Store(cc, e)
-	if st := cc.State(); st.Closed || st.Closing || (obs != nil && obs.gotGoAway()) {
+	if cc.closed() || cc.closing() {
 		d.MarkDead(cc)
-		// x/net's reader may have won LoadAndDelete but not marked yet.
+		// A concurrent MarkDead may have won LoadAndDelete before closing done.
 		e.mark()
 	}
 	return e.done
 }
 
 // forget stops tracking cc.
-func (d *h2ConnDeaths) forget(cc *http2.ClientConn) {
+func (d *h2ConnDeaths) forget(cc *h2ClientConn) {
 	if d != nil {
 		d.conns.Delete(cc)
 	}
@@ -108,12 +172,11 @@ type connectionStater interface {
 // h2FrameObserver wraps a client net.Conn to observe incoming HTTP/2 server
 // frames (SETTINGS and GOAWAY) as the HTTP/2 read loop consumes them.
 //
-// On Go 1.27+, golang.org/x/net/http2 wraps net/http.ClientConn, where:
-//   - ConnPool.MarkDead and ClientConnState.Closing are not triggered on
-//     GOAWAY while streams are still in flight (only once Err() != nil);
-//   - ClientConnState.MaxConcurrentStreams is derived from
-//     Available()+InFlight(), so it is non-zero before the server sends
-//     SETTINGS.
+// Go's net/http.ClientConn does not expose:
+//   - GOAWAY arrival while streams are still in flight (Err() only becomes
+//     non-nil once the connection is closed), or
+//   - whether the server has sent its initial SETTINGS frame (Available()+
+//     InFlight() is non-zero before peer SETTINGS arrive).
 //
 // Parsing the 9-byte HTTP/2 frame headers on Read closes both gaps without
 // extra syscalls, buffering, or allocations.
@@ -132,9 +195,7 @@ type h2FrameObserver struct {
 	goAway       atomic.Bool
 
 	mu       sync.Mutex
-	closed   bool
 	onGoAway func()
-	onClose  func()
 }
 
 type h2TLSFrameObserver struct {
@@ -165,18 +226,6 @@ func (o *h2FrameObserver) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (o *h2FrameObserver) Close() error {
-	o.mu.Lock()
-	o.closed = true
-	fn := o.onClose
-	o.onClose = nil
-	o.mu.Unlock()
-	if fn != nil {
-		fn()
-	}
-	return o.Conn.Close()
-}
-
 func (o *h2FrameObserver) observe(b []byte) {
 	for len(b) > 0 {
 		if o.payloadRem > 0 {
@@ -205,8 +254,8 @@ func (o *h2FrameObserver) observe(b []byte) {
 		}
 		o.hdrN = 0
 		length := uint32(o.hdr[0])<<16 | uint32(o.hdr[1])<<8 | uint32(o.hdr[2])
-		frameType := http2.FrameType(o.hdr[3])
-		flags := http2.Flags(o.hdr[4])
+		frameType := o.hdr[3]
+		flags := o.hdr[4]
 		streamID := (uint32(o.hdr[5])<<24 | uint32(o.hdr[6])<<16 | uint32(o.hdr[7])<<8 | uint32(o.hdr[8])) & 0x7fffffff
 		o.payloadRem = length
 
@@ -215,7 +264,7 @@ func (o *h2FrameObserver) observe(b []byte) {
 			// RFC 9113 §3.4: the server connection preface begins with a
 			// non-ACK SETTINGS frame on stream 0 with payload length a
 			// multiple of 6.
-			if frameType != http2.FrameSettings || flags&http2.FlagSettingsAck != 0 || streamID != 0 || length%6 != 0 {
+			if frameType != h2FrameSettings || flags&h2FlagSettingsAck != 0 || streamID != 0 || length%6 != 0 {
 				o.invalid = true
 				return
 			}
@@ -226,7 +275,7 @@ func (o *h2FrameObserver) observe(b []byte) {
 			}
 			continue
 		}
-		if frameType == http2.FrameGoAway && streamID == 0 && length >= 8 {
+		if frameType == h2FrameGoAway && streamID == 0 && length >= 8 {
 			o.recordGoAway()
 		}
 	}
@@ -253,24 +302,6 @@ func (o *h2FrameObserver) setOnGoAway(fn func()) {
 	if already && fn != nil {
 		fn()
 	}
-}
-
-func (o *h2FrameObserver) setOnClose(fn func()) {
-	o.mu.Lock()
-	closed := o.closed
-	if !closed {
-		o.onClose = fn
-	}
-	o.mu.Unlock()
-	if closed && fn != nil {
-		fn()
-	}
-}
-
-func (o *h2FrameObserver) clearOnClose() {
-	o.mu.Lock()
-	o.onClose = nil
-	o.mu.Unlock()
 }
 
 func (o *h2FrameObserver) hasSeenSettings() bool {

@@ -725,13 +725,13 @@ func TestWatchH2ConnKeepsSaturatedConnection(t *testing.T) {
 	// the client read the server's stream limit. Until it has, the client
 	// assumes more streams are allowed and the server refuses a second one
 	// rather than making it wait, so wait for the limit to be known.
-	require.Eventually(t, func() bool { return w.Conn.State().MaxConcurrentStreams == 1 },
+	require.Eventually(t, func() bool { return w.Conn.maxConcurrentStreams() == 1 },
 		testtime.Second, testtime.Millisecond, "the client must have read the server's stream limit")
 
 	// The server allows one stream at a time, and the slow request has it, so
 	// this one waits for it.
 	waiting := doAsync(t, sender, server.URL+"/")
-	require.Eventually(t, func() bool { return w.Conn.State().StreamsPending == 1 },
+	require.Eventually(t, func() bool { _, p, _ := h2StreamState(w.Conn); return p == 1 },
 		testtime.Second, testtime.Millisecond, "the second request must be waiting for a stream")
 	assert.EqualValues(t, 2, w.StreamCount(), "a request waiting for a stream is in flight on the connection")
 

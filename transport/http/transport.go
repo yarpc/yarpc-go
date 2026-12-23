@@ -22,14 +22,11 @@ package http
 
 import (
 	"context"
-	"crypto/tls"
 	"math/rand"
 	"net"
 	"net/http"
 	"sync"
 	"time"
-
-	"golang.org/x/net/http2"
 
 	"github.com/opentracing/opentracing-go"
 	"go.uber.org/net/metrics"
@@ -361,6 +358,7 @@ func (o *transportOptions) newTransport() *Transport {
 		isolateOutboundConnections: o.isolateOutboundConnections,
 		h1Transport:                buildH1Transport(o),
 		h2Transport:                buildH2Transport(o),
+		h2Deaths:                   &h2ConnDeaths{},
 		h2PoolConfig:               o.connPool,
 		h2PoolProvider:             o.poolConfigProvider,
 		h2OutboundPoolFactory:      o.outboundPoolFactory,
@@ -462,7 +460,14 @@ func buildH1Transport(options *transportOptions) *http.Transport {
 	}
 }
 
-func buildH2Transport(options *transportOptions) *http2.Transport {
+type h2DialSlotKey struct{}
+
+type h2DialSlot struct {
+	obs  *h2FrameObserver
+	stop func() bool
+}
+
+func buildH2Transport(options *transportOptions) *http.Transport {
 	dialContext := options.dialContext
 	if dialContext == nil {
 		dialContext = (&net.Dialer{
@@ -471,27 +476,43 @@ func buildH2Transport(options *transportOptions) *http2.Transport {
 		}).DialContext
 	}
 
-	return &http2.Transport{
-		AllowHTTP: true,
-		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-			return dialContext(ctx, network, addr)
+	var protocols http.Protocols
+	protocols.SetUnencryptedHTTP2(true)
+
+	return &http.Transport{
+		Protocols: &protocols,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			obs, wrapped := newH2FrameObserver(conn)
+			if slot, ok := ctx.Value(h2DialSlotKey{}).(*h2DialSlot); ok && slot != nil {
+				slot.obs = obs
+				// NewClientConn writes the HTTP/2 preface after DialContext
+				// returns without re-checking ctx on the write. Closing
+				// wrapped when ctx ends unblocks a preface write against a
+				// peer that accepts TCP and stalls.
+				slot.stop = context.AfterFunc(ctx, func() { _ = wrapped.Close() })
+			}
+			return wrapped, nil
 		},
 		DisableCompression: options.disableCompression,
 		// IdleConnTimeout is deliberately left zero (never): this transport
-		// only builds the pool's *http2.ClientConns, and the pool owns when
-		// an idle connection is closed (ConnIdleTimeout, and never below
-		// MinConnections). A ClientConn closing itself on its own idle timer
-		// would drop the pool under its floor until the monitor re-dialed.
-		PingTimeout:     defaultHTTP2PingTimeout,
-		ReadIdleTimeout: defaultHTTP2ReadIdleTimeout,
-		// Requests at the server's stream limit wait for a free stream rather
-		// than failing with "client conn not usable" (which x/net expects its
-		// own pool to handle by dialing). The peer's pool decides when to add
-		// connections; waiting requests count toward its in-flight load.
-		StrictMaxConcurrentStreams: true,
-		// Never asked for connections; it only receives x/net's MarkDead
-		// calls for GOAWAY and broken connections (see h2ConnDeaths).
-		ConnPool: &h2ConnDeaths{},
+		// only builds the pool's *http.ClientConns via NewClientConn, and the
+		// pool owns when an idle connection is closed (ConnIdleTimeout, and
+		// never below MinConnections). A ClientConn closing itself on its own
+		// idle timer would drop the pool under its floor until the monitor
+		// re-dialed.
+		HTTP2: &http.HTTP2Config{
+			// Requests at the server's stream limit wait for a free stream
+			// rather than failing with "client conn not usable". The peer's
+			// pool decides when to add connections; waiting requests count
+			// toward its in-flight load.
+			StrictMaxConcurrentRequests: true,
+			PingTimeout:                 defaultHTTP2PingTimeout,
+			SendPingTimeout:             defaultHTTP2ReadIdleTimeout,
+		},
 	}
 }
 
@@ -553,17 +574,17 @@ type Transport struct {
 	configuredOutboundDialers map[string]*Dialer
 
 	h1Transport *http.Transport
-	// h2Transport is shared across all peers, but only as a *http2.ClientConn
-	// factory (via dialH2Conn) and holder of the transport's configured
-	// options (TLS/dial config, timeouts) -- its own internal connection
-	// pooling is never used. Each httpPeer instead owns its own
-	// *connpool.Pool[*http2.ClientConn] (see peer.go and h2PoolConfig below)
-	// so that duplicate peers pointed at the same address end up with
-	// independent HTTP/2 connections rather than sharing one.
-	h2Transport *http2.Transport
-	// h2Observers maps live *http2.ClientConn instances created by dialH2Conn
-	// to their wire-level frame observers (see h2FrameObserver).
-	h2Observers sync.Map // *http2.ClientConn -> *h2FrameObserver
+	// h2Transport is shared across all peers, but only as an *http.ClientConn
+	// factory (via dialH2Conn / NewClientConn) and holder of the transport's
+	// configured HTTP/2 options -- its own internal connection pooling is never
+	// used. Each httpPeer instead owns its own *connpool.Pool[*h2ClientConn]
+	// (see peer.go and h2PoolConfig below) so that duplicate peers pointed at
+	// the same address end up with independent HTTP/2 connections rather than
+	// sharing one.
+	h2Transport *http.Transport
+	// h2Deaths notifies peer connection watchers when an HTTP/2 connection
+	// breaks or receives GOAWAY (see h2ConnDeaths).
+	h2Deaths *h2ConnDeaths
 	// h2PoolConfig is the transport-wide connpool.Config every peer's HTTP/2
 	// pool starts from, before a Dialer's OutboundConnectionPool override
 	// and any live provider are applied (see resolveH2PoolConfig and
@@ -662,7 +683,7 @@ func (a *Transport) stopPeerH2Pools() {
 	}
 	a.lock.Unlock()
 
-	pools := make([]*connpool.Pool[*http2.ClientConn], 0, len(peers))
+	pools := make([]*connpool.Pool[*h2ClientConn], 0, len(peers))
 	for _, p := range peers {
 		if pool := p.loadH2Pool(); pool != nil {
 			pools = append(pools, pool)
@@ -676,58 +697,46 @@ func (a *Transport) stopPeerH2Pools() {
 	}
 }
 
-// h2ConnDeaths returns the registry through which the h2Transport reports
-// dead connections, or nil if the transport was built without one.
+// h2ConnDeaths returns the registry through which HTTP/2 connections report
+// deaths and GOAWAYs, or nil if the transport was built without one.
 func (a *Transport) h2ConnDeaths() *h2ConnDeaths {
 	if a.h2Transport == nil {
 		return nil
 	}
-	deaths, _ := a.h2Transport.ConnPool.(*h2ConnDeaths)
-	return deaths
+	return a.h2Deaths
 }
 
-// h2Observer returns the frame observer registered for cc, or nil if none.
-func (a *Transport) h2Observer(cc *http2.ClientConn) *h2FrameObserver {
-	if v, ok := a.h2Observers.Load(cc); ok {
-		return v.(*h2FrameObserver)
-	}
-	return nil
-}
-
-// forgetH2Observer removes the frame observer registered for cc.
-func (a *Transport) forgetH2Observer(cc *http2.ClientConn) {
-	a.h2Observers.Delete(cc)
-}
-
-// dialH2Conn dials a raw connection to addr using the transport's configured
-// dial settings and wraps it as an *http2.ClientConn. Used as the Dial
-// function for every peer's HTTP/2 connpool.Pool (see peer.go).
-func (a *Transport) dialH2Conn(ctx context.Context, addr string) (*http2.ClientConn, error) {
-	conn, err := a.h2Transport.DialTLSContext(ctx, "tcp", addr, nil)
-	if err != nil {
-		return nil, err
-	}
-	obs, wrappedConn := newH2FrameObserver(conn)
-	// NewClientConn writes the HTTP/2 preface before it returns, and takes no
-	// context. A connection whose first write blocks (a dialer may hand back
-	// one that handshakes on first use) would hold up the pool's shutdown, and
-	// the scaling slot, until it did not. So ctx ending closes the connection,
-	// which ends the write.
-	stop := context.AfterFunc(ctx, func() { _ = wrappedConn.Close() })
-	cc, err := a.h2Transport.NewClientConn(wrappedConn)
-	if !stop() {
+// dialH2Conn dials an unencrypted HTTP/2 connection to addr using the
+// transport's configured dial settings and wraps it as an *h2ClientConn. Used
+// as the Dial function for every peer's HTTP/2 connpool.Pool (see peer.go).
+func (a *Transport) dialH2Conn(ctx context.Context, addr string) (*h2ClientConn, error) {
+	var slot h2DialSlot
+	dialCtx := context.WithValue(ctx, h2DialSlotKey{}, &slot)
+	cc, err := a.h2Transport.NewClientConn(dialCtx, "http", addr)
+	if slot.stop != nil && !slot.stop() {
+		if cc != nil {
+			_ = cc.Close()
+		}
 		return nil, ctx.Err()
 	}
 	if err != nil {
-		wrappedConn.Close()
 		return nil, err
 	}
-	a.h2Observers.Store(cc, obs)
-	obs.setOnClose(func() { a.forgetH2Observer(cc) })
-	if deaths := a.h2ConnDeaths(); deaths != nil {
-		obs.setOnGoAway(func() { deaths.MarkDead(cc) })
+	h2cc := &h2ClientConn{
+		cc:       cc,
+		observer: slot.obs,
 	}
-	return cc, nil
+	if deaths := a.h2ConnDeaths(); deaths != nil {
+		cc.SetStateHook(func(c *http.ClientConn) {
+			if c.Err() != nil {
+				deaths.MarkDead(h2cc)
+			}
+		})
+		if slot.obs != nil {
+			slot.obs.setOnGoAway(func() { deaths.MarkDead(h2cc) })
+		}
+	}
+	return h2cc, nil
 }
 
 // IsRunning returns whether the HTTP transport is running.

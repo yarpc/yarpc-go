@@ -125,12 +125,12 @@ func TestIsRetryableH2Error(t *testing.T) {
 	}{
 		{
 			msg:  "refused stream",
-			err:  http2.StreamError{Code: http2.ErrCodeRefusedStream},
+			err:  h2StreamError{Code: h2ErrCodeRefusedStream},
 			want: true,
 		},
 		{
 			msg:  "other stream error code",
-			err:  http2.StreamError{Code: http2.ErrCodeProtocol},
+			err:  h2StreamError{Code: h2ErrCodeProtocol},
 			want: false,
 		},
 		{
@@ -262,7 +262,7 @@ func TestH2ConnSenderDo(t *testing.T) {
 	pool := connpool.NewPool(
 		context.Background(),
 		func() connpool.Config { return connpool.Config{MinConnections: 1, MaxConnections: 1} },
-		func(ctx context.Context) (*http2.ClientConn, error) { return tr.dialH2Conn(ctx, addr) },
+		func(ctx context.Context) (*h2ClientConn, error) { return tr.dialH2Conn(ctx, addr) },
 		zap.NewNop(),
 		addr,
 		nil,
@@ -272,7 +272,7 @@ func TestH2ConnSenderDo(t *testing.T) {
 	// httpPeer.watchH2Conn's teardown-only half so pool.Wait() below
 	// doesn't hang on the connections this test adds directly. AddConn runs
 	// OnConnAdded in its own goroutine, so it can block here.
-	pool.OnConnAdded = func(w *connpool.Wrapper[*http2.ClientConn]) {
+	pool.OnConnAdded = func(w *connpool.Wrapper[*h2ClientConn]) {
 		<-w.Context().Done()
 		w.Conn.Close()
 		pool.Remove(w)
@@ -417,17 +417,17 @@ func TestH2PeerSenderLifecycleErrors(t *testing.T) {
 // newTestH2Pool builds a pool of HTTP/2 connections to addr whose per-
 // connection watcher only does the teardown half of httpPeer.watchH2Conn, so
 // the tests below control connection health themselves.
-func newTestH2Pool(t *testing.T, tr *Transport, addr string) *connpool.Pool[*http2.ClientConn] {
+func newTestH2Pool(t *testing.T, tr *Transport, addr string) *connpool.Pool[*h2ClientConn] {
 	t.Helper()
 	pool := connpool.NewPool(
 		context.Background(),
 		func() connpool.Config { return connpool.Config{MinConnections: 1, MaxConnections: 1} },
-		func(ctx context.Context) (*http2.ClientConn, error) { return tr.dialH2Conn(ctx, addr) },
+		func(ctx context.Context) (*h2ClientConn, error) { return tr.dialH2Conn(ctx, addr) },
 		zap.NewNop(),
 		addr,
 		nil,
 	)
-	pool.OnConnAdded = func(w *connpool.Wrapper[*http2.ClientConn]) {
+	pool.OnConnAdded = func(w *connpool.Wrapper[*h2ClientConn]) {
 		<-w.Context().Done()
 		_ = w.Conn.Close()
 		pool.Remove(w)
@@ -581,7 +581,7 @@ func TestH2ConnSenderRetiresAConnectionThatIsNotUsable(t *testing.T) {
 		wantRetired bool
 	}{
 		{name: "client conn not usable", err: errors.New(h2ErrClientConnUnusable), wantRetired: true},
-		{name: "stream reset", err: http2.StreamError{Code: http2.ErrCodeCancel}},
+		{name: "stream reset", err: h2StreamError{Code: h2ErrCodeCancel}},
 		{name: "unrelated error", err: errors.New("boom")},
 	}
 	for _, tt := range tests {
@@ -737,6 +737,36 @@ func TestH2RetryBackoff(t *testing.T) {
 			assert.LessOrEqual(t, got, base+base/10, "retry %d", retry)
 		}
 	}
+}
+
+// TestH2PeerSenderReplaysRefusedStream verifies that a real wire-level
+// RST_STREAM(REFUSED_STREAM) returned by Go's net/http HTTP/2 client is
+// recognized via h2StreamError (structural errors.AsType) and replayed.
+func TestH2PeerSenderReplaysRefusedStream(t *testing.T) {
+	s := newRawH2Server(t)
+	var attempts atomic.Int32
+	s.handler = func(c *rawH2Conn, streamID uint32) {
+		if attempts.Add(1) == 1 {
+			_ = c.write(func(fr *http2.Framer) error {
+				return fr.WriteRSTStream(streamID, http2.ErrCodeRefusedStream)
+			})
+			return
+		}
+		_ = c.respondWithBody(streamID, "retried-ok")
+	}
+
+	p := newBackoffTestPeer(t, s.addr())
+	req, err := http.NewRequest(http.MethodGet, s.url()+"/", nil)
+	require.NoError(t, err)
+
+	resp, err := (&h2PeerSender{peer: p}).Do(req)
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	assert.Equal(t, "retried-ok", string(body))
+	assert.EqualValues(t, 2, attempts.Load())
 }
 
 func TestSleepContext(t *testing.T) {

@@ -360,7 +360,7 @@ func TestWatchH2ConnGoAwayNoticedByAFailedPingIsHandledAsItsDeathIs(t *testing.T
 	s := newRawH2Server(t)
 	s.holdPings()
 	tr := NewTransport(Meter(root.Scope()), ServiceName("test-svc"))
-	tr.h2Transport.ConnPool = nil // nothing reports the death: only the ping can tell
+	tr.h2Deaths = nil // nothing reports the death: only the ping can tell
 	_, pool := newWatchedPoolOn(t, tr, s.addr())
 	w, err := pool.AddConn()
 	require.NoError(t, err)
@@ -380,7 +380,7 @@ func TestWatchH2ConnPollRetiresAConnectionThatWentAwayUnnoticed(t *testing.T) {
 	h2Timings(t, 20*time.Millisecond, 10*time.Second)
 	s := newRawH2Server(t)
 	tr := NewTransport()
-	tr.h2Transport.ConnPool = nil
+	tr.h2Deaths = nil
 	require.Nil(t, tr.h2ConnDeaths())
 	_, pool := newWatchedPoolOn(t, tr, s.addr())
 	w, err := pool.AddConn()
@@ -485,8 +485,8 @@ func TestRetireClosedH2ConnState(t *testing.T) {
 			_, pool := newWatchedPool(t, s.addr(), Meter(root.Scope()), ServiceName("test-svc"))
 			// The connections of this pool are not watched for health: the
 			// test says when each is ready and used.
-			pool.ReadyNow = func(*http2.ClientConn) bool { return tt.ready }
-			pool.OnConnAdded = func(w *connpool.Wrapper[*http2.ClientConn]) {
+			pool.ReadyNow = func(*h2ClientConn) bool { return tt.ready }
+			pool.OnConnAdded = func(w *connpool.Wrapper[*h2ClientConn]) {
 				<-w.Context().Done()
 				_ = w.Conn.Close()
 				pool.Remove(w)
@@ -497,14 +497,13 @@ func TestRetireClosedH2ConnState(t *testing.T) {
 			require.NoError(t, err)
 			if tt.used {
 				require.Eventually(t, func() bool {
-					return w.Conn.State().MaxConcurrentStreams > 0
+					return w.Conn.seenSettings()
 				}, 5*time.Second, time.Millisecond, "the server's SETTINGS must arrive before simulating a used H2 connection")
 				w.IncStreamCount()
 				w.DecStreamCount()
 			}
 
-			st := w.Conn.State()
-			retireClosedH2ConnState(pool, w, st.Closed, st.MaxConcurrentStreams > 0 && !tt.noSettings)
+			retireClosedH2ConnState(pool, w, w.Conn.closed(), w.Conn.seenSettings() && !tt.noSettings)
 
 			assert.Equal(t, connpool.StateRetiring, w.GetState())
 			if tt.wantFailed {
@@ -791,7 +790,7 @@ func TestWatchH2ConnPingFindsAUsedConnectionOfAPeerThatNeverSpokeHTTP2Closed(t *
 
 	root := metrics.New()
 	tr := NewTransport(Meter(root.Scope()), ServiceName("test-svc"))
-	tr.h2Transport.ConnPool = nil
+	tr.h2Deaths = nil
 	_, pool := newWatchedPoolOn(t, tr, ln.Addr().String())
 	w, err := pool.AddConn()
 	require.NoError(t, err)
