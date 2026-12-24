@@ -288,7 +288,9 @@ const (
 )
 
 func isRetryableH2Error(err error) bool {
-	if se, ok := err.(http2.StreamError); ok {
+	// On Go 1.27, x/net/http2 can use net/http's HTTP/2 client. Its stream
+	// errors convert to http2.StreamError through As, not a type assertion.
+	if se, ok := errors.AsType[http2.StreamError](err); ok {
 		return se.Code == http2.ErrCodeRefusedStream
 	}
 	switch err.Error() {
