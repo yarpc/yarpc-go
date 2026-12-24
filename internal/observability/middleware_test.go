@@ -43,6 +43,41 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 )
 
+func TestStreamEventSampling(t *testing.T) {
+	core, logs := observer.New(zapcore.InfoLevel)
+	calls := 0
+	c := call{
+		edge:    &edge{logger: zap.New(zapcore.NewSamplerWithOptions(core, time.Hour, 1, 0))},
+		ctx:     context.Background(),
+		levels:  &levels{success: zapcore.InfoLevel},
+		rpcType: transport.Streaming,
+		extract: func(context.Context) zap.Field {
+			calls++
+			return zap.Int("event", calls)
+		},
+	}
+	for i := 0; i < 2; i++ {
+		c.logStreamEvent(nil, true, "send", "failed")
+	}
+	require.Equal(t, 2, calls)
+	require.Equal(t, 1, logs.Len())
+	assert.Equal(t, int64(1), logs.All()[0].ContextMap()["event"])
+}
+
+func BenchmarkFilteredStreamEvent(b *testing.B) {
+	c := call{
+		edge:    &edge{logger: zap.NewNop()},
+		ctx:     context.Background(),
+		levels:  &levels{success: zapcore.DebugLevel},
+		rpcType: transport.Streaming,
+		extract: NewNopContextExtractor(),
+	}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		c.logStreamEvent(nil, true, "send", "failed")
+	}
+}
+
 func TestNewMiddlewareLogLevels(t *testing.T) {
 	// It's a bit unfortunate that we're asserting conditions about the
 	// internal state of Middleware and graph here but short of duplicating
