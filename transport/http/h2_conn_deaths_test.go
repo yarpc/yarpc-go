@@ -61,7 +61,7 @@ func TestH2ConnDeathsNeverHandsOutAConnection(t *testing.T) {
 }
 
 // dialRaw dials a connection to s through tr, as a peer's pool does.
-func dialRaw(t *testing.T, tr *Transport, s *rawH2Server) *http2.ClientConn {
+func dialRaw(t *testing.T, tr *Transport, s *rawH2Server) *h2ClientConn {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -164,7 +164,7 @@ func TestH2ConnDeathsMarkDead(t *testing.T) {
 	cc := dialRaw(t, tr, s)
 
 	t.Run("a connection nobody watches is ignored", func(t *testing.T) {
-		assert.NotPanics(t, func() { deaths.MarkDead(cc) })
+		assert.NotPanics(t, func() { deaths.MarkDead(cc.ClientConn) })
 	})
 
 	t.Run("it is reported once, however often it is marked", func(t *testing.T) {
@@ -172,12 +172,12 @@ func TestH2ConnDeathsMarkDead(t *testing.T) {
 		require.False(t, isClosed(dead))
 
 		assert.NotPanics(t, func() {
-			deaths.MarkDead(cc)
-			deaths.MarkDead(cc)
+			deaths.MarkDead(cc.ClientConn)
+			deaths.MarkDead(cc.ClientConn)
 		})
 
 		assert.True(t, isClosed(dead))
-		_, tracked := deaths.conns.Load(cc)
+		_, tracked := deaths.conns.Load(cc.ClientConn)
 		assert.False(t, tracked, "a connection that is dead is not tracked any more")
 	})
 }
@@ -190,14 +190,28 @@ func TestH2ConnDeathsForgetStopsTracking(t *testing.T) {
 	dead := deaths.watch(cc)
 
 	deaths.forget(cc)
-	deaths.MarkDead(cc)
+	deaths.MarkDead(cc.ClientConn)
 
-	_, tracked := deaths.conns.Load(cc)
+	_, tracked := deaths.conns.Load(cc.ClientConn)
 	assert.False(t, tracked)
 	assert.False(t, isClosed(dead), "a connection that is no longer watched is not reported")
 }
 
 func TestH2FrameObserverSettingsAndGoAway(t *testing.T) {
+	t.Run("GOAWAY bytes in DATA are not a connection event", func(t *testing.T) {
+		var wire, payload bytes.Buffer
+		require.NoError(t, http2.NewFramer(&payload, nil).WriteGoAway(1, http2.ErrCodeNo, nil))
+		fr := http2.NewFramer(&wire, nil)
+		require.NoError(t, fr.WriteSettings())
+		require.NoError(t, fr.WriteData(1, false, payload.Bytes()))
+		obs, _ := newH2FrameObserver(nil)
+		obs.observe(wire.Bytes())
+		require.True(t, obs.hasSeenSettings())
+		require.False(t, obs.gotGoAway())
+		obs.observe(payload.Bytes())
+		require.True(t, obs.gotGoAway())
+	})
+
 	t.Run("settings with payload then goaway across fragmented reads", func(t *testing.T) {
 		var wire bytes.Buffer
 		fr := http2.NewFramer(&wire, nil)

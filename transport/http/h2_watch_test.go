@@ -485,8 +485,8 @@ func TestRetireClosedH2ConnState(t *testing.T) {
 			_, pool := newWatchedPool(t, s.addr(), Meter(root.Scope()), ServiceName("test-svc"))
 			// The connections of this pool are not watched for health: the
 			// test says when each is ready and used.
-			pool.ReadyNow = func(*http2.ClientConn) bool { return tt.ready }
-			pool.OnConnAdded = func(w *connpool.Wrapper[*http2.ClientConn]) {
+			pool.ReadyNow = func(*h2ClientConn) bool { return tt.ready }
+			pool.OnConnAdded = func(w *connpool.Wrapper[*h2ClientConn]) {
 				<-w.Context().Done()
 				_ = w.Conn.Close()
 				pool.Remove(w)
@@ -497,14 +497,14 @@ func TestRetireClosedH2ConnState(t *testing.T) {
 			require.NoError(t, err)
 			if tt.used {
 				require.Eventually(t, func() bool {
-					return w.Conn.State().MaxConcurrentStreams > 0
+					return w.Conn.observer.hasSeenSettings()
 				}, 5*time.Second, time.Millisecond, "the server's SETTINGS must arrive before simulating a used H2 connection")
 				w.IncStreamCount()
 				w.DecStreamCount()
 			}
 
 			st := w.Conn.State()
-			retireClosedH2ConnState(pool, w, st.Closed, st.MaxConcurrentStreams > 0 && !tt.noSettings)
+			retireClosedH2ConnState(pool, w, st.Closed, w.Conn.observer.hasSeenSettings() && !tt.noSettings)
 
 			assert.Equal(t, connpool.StateRetiring, w.GetState())
 			if tt.wantFailed {
@@ -776,6 +776,11 @@ func TestWatchH2ConnPeerThatNeverSpeaksHTTP2IsBackedOffFromAfterItTookARequest(t
 // it does when the death is reported (see TestRetireClosedH2ConnState): the peer
 // is not one that speaks HTTP/2 and is alive.
 func TestWatchH2ConnPingFindsAUsedConnectionOfAPeerThatNeverSpokeHTTP2Closed(t *testing.T) {
+	t.Run("watch immediately", func(t *testing.T) { testCloseBeforeSettings(t, false) })
+	t.Run("watch after close", func(t *testing.T) { testCloseBeforeSettings(t, true) })
+}
+
+func testCloseBeforeSettings(t *testing.T, delayWatch bool) {
 	// Neither the poll nor the ping timeout ends the connection: only the peer's
 	// closing it does, and only the ping can tell.
 	h2Timings(t, time.Hour, time.Hour)
@@ -793,6 +798,17 @@ func TestWatchH2ConnPingFindsAUsedConnectionOfAPeerThatNeverSpokeHTTP2Closed(t *
 	tr := NewTransport(Meter(root.Scope()), ServiceName("test-svc"))
 	tr.h2Transport.ConnPool = nil
 	_, pool := newWatchedPoolOn(t, tr, ln.Addr().String())
+	start := make(chan struct{})
+	if delayWatch {
+		watch := pool.OnConnAdded
+		pool.OnConnAdded = func(w *connpool.Wrapper[*h2ClientConn]) {
+			select {
+			case <-start:
+			case <-w.Context().Done():
+			}
+			watch(w)
+		}
+	}
 	w, err := pool.AddConn()
 	require.NoError(t, err)
 	var c net.Conn
@@ -801,10 +817,19 @@ func TestWatchH2ConnPingFindsAUsedConnectionOfAPeerThatNeverSpokeHTTP2Closed(t *
 	case <-time.After(5 * time.Second):
 		t.Fatal("the peer was not connected to")
 	}
+	// A pool capacity check can cache the provisional stream limit before
+	// the peer has sent its first frame.
+	_ = w.Conn.State()
 	w.IncStreamCount() // it has carried a request
 	w.DecStreamCount()
 
 	require.NoError(t, c.Close()) // and the peer, which has not sent a byte, closes it
+	if delayWatch {
+		require.Eventually(t, func() bool {
+			return w.Conn.State().Closed
+		}, 5*time.Second, time.Millisecond)
+		close(start)
+	}
 
 	waitStopped(t, w)
 	assert.EqualValues(t, 1, dialFailures(t, root), "the connection counted as a failed connect")

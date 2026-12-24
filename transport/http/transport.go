@@ -557,13 +557,10 @@ type Transport struct {
 	// factory (via dialH2Conn) and holder of the transport's configured
 	// options (TLS/dial config, timeouts) -- its own internal connection
 	// pooling is never used. Each httpPeer instead owns its own
-	// *connpool.Pool[*http2.ClientConn] (see peer.go and h2PoolConfig below)
+	// *connpool.Pool[*h2ClientConn] (see peer.go and h2PoolConfig below)
 	// so that duplicate peers pointed at the same address end up with
 	// independent HTTP/2 connections rather than sharing one.
 	h2Transport *http2.Transport
-	// h2Observers maps live *http2.ClientConn instances created by dialH2Conn
-	// to their wire-level frame observers (see h2FrameObserver).
-	h2Observers sync.Map // *http2.ClientConn -> *h2FrameObserver
 	// h2PoolConfig is the transport-wide connpool.Config every peer's HTTP/2
 	// pool starts from, before a Dialer's OutboundConnectionPool override
 	// and any live provider are applied (see resolveH2PoolConfig and
@@ -662,7 +659,7 @@ func (a *Transport) stopPeerH2Pools() {
 	}
 	a.lock.Unlock()
 
-	pools := make([]*connpool.Pool[*http2.ClientConn], 0, len(peers))
+	pools := make([]*connpool.Pool[*h2ClientConn], 0, len(peers))
 	for _, p := range peers {
 		if pool := p.loadH2Pool(); pool != nil {
 			pools = append(pools, pool)
@@ -686,23 +683,17 @@ func (a *Transport) h2ConnDeaths() *h2ConnDeaths {
 	return deaths
 }
 
-// h2Observer returns the frame observer registered for cc, or nil if none.
-func (a *Transport) h2Observer(cc *http2.ClientConn) *h2FrameObserver {
-	if v, ok := a.h2Observers.Load(cc); ok {
-		return v.(*h2FrameObserver)
-	}
-	return nil
-}
-
-// forgetH2Observer removes the frame observer registered for cc.
-func (a *Transport) forgetH2Observer(cc *http2.ClientConn) {
-	a.h2Observers.Delete(cc)
+// Keep the observed state available to the watcher and failed requests even
+// after the socket closes, without a per-request registry lookup.
+type h2ClientConn struct {
+	*http2.ClientConn
+	observer *h2FrameObserver
 }
 
 // dialH2Conn dials a raw connection to addr using the transport's configured
 // dial settings and wraps it as an *http2.ClientConn. Used as the Dial
 // function for every peer's HTTP/2 connpool.Pool (see peer.go).
-func (a *Transport) dialH2Conn(ctx context.Context, addr string) (*http2.ClientConn, error) {
+func (a *Transport) dialH2Conn(ctx context.Context, addr string) (*h2ClientConn, error) {
 	conn, err := a.h2Transport.DialTLSContext(ctx, "tcp", addr, nil)
 	if err != nil {
 		return nil, err
@@ -722,12 +713,10 @@ func (a *Transport) dialH2Conn(ctx context.Context, addr string) (*http2.ClientC
 		wrappedConn.Close()
 		return nil, err
 	}
-	a.h2Observers.Store(cc, obs)
-	obs.setOnClose(func() { a.forgetH2Observer(cc) })
 	if deaths := a.h2ConnDeaths(); deaths != nil {
 		obs.setOnGoAway(func() { deaths.MarkDead(cc) })
 	}
-	return cc, nil
+	return &h2ClientConn{ClientConn: cc, observer: obs}, nil
 }
 
 // IsRunning returns whether the HTTP transport is running.

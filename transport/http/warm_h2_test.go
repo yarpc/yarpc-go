@@ -42,7 +42,6 @@ import (
 	"go.uber.org/yarpc/transport/internal/connpool"
 	"go.uber.org/yarpc/yarpcconfig"
 	"go.uber.org/yarpc/yarpcerrors"
-	"golang.org/x/net/http2"
 )
 
 // scriptedDest is where a transport's dials go. A test can take it down, which
@@ -114,14 +113,14 @@ func retainedPeerCount(tr *Transport) int {
 	return len(tr.peers)
 }
 
-func awaitPool(t *testing.T, p *httpPeer) *connpool.Pool[*http2.ClientConn] {
+func awaitPool(t *testing.T, p *httpPeer) *connpool.Pool[*h2ClientConn] {
 	t.Helper()
 	require.Eventually(t, func() bool { return p.loadH2Pool() != nil }, 5*time.Second, time.Millisecond,
 		"the peer's HTTP/2 pool was not created")
 	return p.loadH2Pool()
 }
 
-func awaitReadyConns(t *testing.T, pool *connpool.Pool[*http2.ClientConn], n int) {
+func awaitReadyConns(t *testing.T, pool *connpool.Pool[*h2ClientConn], n int) {
 	t.Helper()
 	require.Eventually(t, func() bool {
 		ready := 0
@@ -692,7 +691,7 @@ func TestConcurrentFirstUsesOfAColdPeerCreateOnePool(t *testing.T) {
 	const users = 16
 	for round := 0; round < 200; round++ {
 		p := newPeer("127.0.0.1:1", tr)
-		pools := make([]*connpool.Pool[*http2.ClientConn], users)
+		pools := make([]*connpool.Pool[*h2ClientConn], users)
 		var ready, wg sync.WaitGroup
 		ready.Add(1)
 		for i := range pools {

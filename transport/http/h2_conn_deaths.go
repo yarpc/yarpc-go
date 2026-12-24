@@ -72,22 +72,14 @@ func (d *h2ConnDeaths) MarkDead(cc *http2.ClientConn) {
 // watch returns a channel that is closed once cc is dead (nil, never firing,
 // for a nil receiver). The state is checked after registering, so a death
 // before registration is not missed.
-//
-// One narrow gap remains: x/net calls MarkDead for a GOAWAY before recording
-// it in the connection's state, so a GOAWAY arriving just before registration
-// can be missed. The watcher's state poll catches it within a poll interval.
-func (d *h2ConnDeaths) watch(cc *http2.ClientConn) <-chan struct{} {
-	return d.watchWithObserver(cc, nil)
-}
-
-func (d *h2ConnDeaths) watchWithObserver(cc *http2.ClientConn, obs *h2FrameObserver) <-chan struct{} {
+func (d *h2ConnDeaths) watch(cc *h2ClientConn) <-chan struct{} {
 	if d == nil {
 		return nil
 	}
 	e := &h2ConnDeath{done: make(chan struct{})}
-	d.conns.Store(cc, e)
-	if st := cc.State(); st.Closed || st.Closing || (obs != nil && obs.gotGoAway()) {
-		d.MarkDead(cc)
+	d.conns.Store(cc.ClientConn, e)
+	if st := cc.State(); st.Closed || st.Closing || cc.observer.gotGoAway() {
+		d.MarkDead(cc.ClientConn)
 		// x/net's reader may have won LoadAndDelete but not marked yet.
 		e.mark()
 	}
@@ -95,9 +87,9 @@ func (d *h2ConnDeaths) watchWithObserver(cc *http2.ClientConn, obs *h2FrameObser
 }
 
 // forget stops tracking cc.
-func (d *h2ConnDeaths) forget(cc *http2.ClientConn) {
+func (d *h2ConnDeaths) forget(cc *h2ClientConn) {
 	if d != nil {
-		d.conns.Delete(cc)
+		d.conns.Delete(cc.ClientConn)
 	}
 }
 
@@ -126,15 +118,13 @@ type h2FrameObserver struct {
 	payloadRem      uint32
 	firstFrame      bool
 	pendingSettings bool
-	invalid         bool
+	done            bool // invalid preface or first GOAWAY observed
 
 	seenSettings atomic.Bool
 	goAway       atomic.Bool
 
 	mu       sync.Mutex
-	closed   bool
 	onGoAway func()
-	onClose  func()
 }
 
 type h2TLSFrameObserver struct {
@@ -159,22 +149,10 @@ func newH2FrameObserver(conn net.Conn) (*h2FrameObserver, net.Conn) {
 
 func (o *h2FrameObserver) Read(p []byte) (int, error) {
 	n, err := o.Conn.Read(p)
-	if n > 0 && !o.invalid {
+	if n > 0 && !o.done {
 		o.observe(p[:n])
 	}
 	return n, err
-}
-
-func (o *h2FrameObserver) Close() error {
-	o.mu.Lock()
-	o.closed = true
-	fn := o.onClose
-	o.onClose = nil
-	o.mu.Unlock()
-	if fn != nil {
-		fn()
-	}
-	return o.Conn.Close()
 }
 
 func (o *h2FrameObserver) observe(b []byte) {
@@ -192,31 +170,33 @@ func (o *h2FrameObserver) observe(b []byte) {
 			}
 			continue
 		}
-		need := 9 - o.hdrN
-		take := len(b)
-		if take > need {
-			take = need
+		// Inspect complete headers in place. Only a split header needs copying.
+		var hdr []byte
+		if o.hdrN == 0 && len(b) >= len(o.hdr) {
+			hdr, b = b[:9], b[9:]
+		} else {
+			n := copy(o.hdr[o.hdrN:], b)
+			o.hdrN += n
+			if o.hdrN < len(o.hdr) {
+				return
+			}
+			o.hdrN = 0
+			hdr, b = o.hdr[:], b[n:]
 		}
-		copy(o.hdr[o.hdrN:], b[:take])
-		o.hdrN += take
-		b = b[take:]
-		if o.hdrN < 9 {
-			break
-		}
-		o.hdrN = 0
-		length := uint32(o.hdr[0])<<16 | uint32(o.hdr[1])<<8 | uint32(o.hdr[2])
-		frameType := http2.FrameType(o.hdr[3])
-		flags := http2.Flags(o.hdr[4])
-		streamID := (uint32(o.hdr[5])<<24 | uint32(o.hdr[6])<<16 | uint32(o.hdr[7])<<8 | uint32(o.hdr[8])) & 0x7fffffff
+		length := uint32(hdr[0])<<16 | uint32(hdr[1])<<8 | uint32(hdr[2])
+		frameType := http2.FrameType(hdr[3])
 		o.payloadRem = length
-
+		if !o.firstFrame && frameType != http2.FrameGoAway {
+			continue
+		}
+		streamID := (uint32(hdr[5])<<24 | uint32(hdr[6])<<16 | uint32(hdr[7])<<8 | uint32(hdr[8])) & 0x7fffffff
 		if o.firstFrame {
 			o.firstFrame = false
 			// RFC 9113 §3.4: the server connection preface begins with a
 			// non-ACK SETTINGS frame on stream 0 with payload length a
 			// multiple of 6.
-			if frameType != http2.FrameSettings || flags&http2.FlagSettingsAck != 0 || streamID != 0 || length%6 != 0 {
-				o.invalid = true
+			if frameType != http2.FrameSettings || http2.Flags(hdr[4])&http2.FlagSettingsAck != 0 || streamID != 0 || length%6 != 0 {
+				o.done = true
 				return
 			}
 			if length == 0 {
@@ -226,8 +206,10 @@ func (o *h2FrameObserver) observe(b []byte) {
 			}
 			continue
 		}
-		if frameType == http2.FrameGoAway && streamID == 0 && length >= 8 {
+		if streamID == 0 && length >= 8 {
+			o.done = true
 			o.recordGoAway()
+			return
 		}
 	}
 }
@@ -253,24 +235,6 @@ func (o *h2FrameObserver) setOnGoAway(fn func()) {
 	if already && fn != nil {
 		fn()
 	}
-}
-
-func (o *h2FrameObserver) setOnClose(fn func()) {
-	o.mu.Lock()
-	closed := o.closed
-	if !closed {
-		o.onClose = fn
-	}
-	o.mu.Unlock()
-	if closed && fn != nil {
-		fn()
-	}
-}
-
-func (o *h2FrameObserver) clearOnClose() {
-	o.mu.Lock()
-	o.onClose = nil
-	o.mu.Unlock()
 }
 
 func (o *h2FrameObserver) hasSeenSettings() bool {

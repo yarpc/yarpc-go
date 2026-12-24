@@ -262,7 +262,7 @@ func TestH2ConnSenderDo(t *testing.T) {
 	pool := connpool.NewPool(
 		context.Background(),
 		func() connpool.Config { return connpool.Config{MinConnections: 1, MaxConnections: 1} },
-		func(ctx context.Context) (*http2.ClientConn, error) { return tr.dialH2Conn(ctx, addr) },
+		func(ctx context.Context) (*h2ClientConn, error) { return tr.dialH2Conn(ctx, addr) },
 		zap.NewNop(),
 		addr,
 		nil,
@@ -272,7 +272,7 @@ func TestH2ConnSenderDo(t *testing.T) {
 	// httpPeer.watchH2Conn's teardown-only half so pool.Wait() below
 	// doesn't hang on the connections this test adds directly. AddConn runs
 	// OnConnAdded in its own goroutine, so it can block here.
-	pool.OnConnAdded = func(w *connpool.Wrapper[*http2.ClientConn]) {
+	pool.OnConnAdded = func(w *connpool.Wrapper[*h2ClientConn]) {
 		<-w.Context().Done()
 		w.Conn.Close()
 		pool.Remove(w)
@@ -417,17 +417,17 @@ func TestH2PeerSenderLifecycleErrors(t *testing.T) {
 // newTestH2Pool builds a pool of HTTP/2 connections to addr whose per-
 // connection watcher only does the teardown half of httpPeer.watchH2Conn, so
 // the tests below control connection health themselves.
-func newTestH2Pool(t *testing.T, tr *Transport, addr string) *connpool.Pool[*http2.ClientConn] {
+func newTestH2Pool(t *testing.T, tr *Transport, addr string) *connpool.Pool[*h2ClientConn] {
 	t.Helper()
 	pool := connpool.NewPool(
 		context.Background(),
 		func() connpool.Config { return connpool.Config{MinConnections: 1, MaxConnections: 1} },
-		func(ctx context.Context) (*http2.ClientConn, error) { return tr.dialH2Conn(ctx, addr) },
+		func(ctx context.Context) (*h2ClientConn, error) { return tr.dialH2Conn(ctx, addr) },
 		zap.NewNop(),
 		addr,
 		nil,
 	)
-	pool.OnConnAdded = func(w *connpool.Wrapper[*http2.ClientConn]) {
+	pool.OnConnAdded = func(w *connpool.Wrapper[*h2ClientConn]) {
 		<-w.Context().Done()
 		_ = w.Conn.Close()
 		pool.Remove(w)

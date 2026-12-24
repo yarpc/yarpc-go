@@ -68,7 +68,7 @@ func (c *gateConn) Close() error {
 // is stuck: the peer stopped reading, and a request sent after that holds
 // x/net's write mutex, which every State call waits for, until the connection
 // is closed. It must be called after h2Timings.
-func stuckWriterConn(t *testing.T) (*rawH2Server, *connpool.Pool[*http2.ClientConn], *connpool.Wrapper[*http2.ClientConn]) {
+func stuckWriterConn(t *testing.T) (*rawH2Server, *connpool.Pool[*h2ClientConn], *connpool.Wrapper[*h2ClientConn]) {
 	t.Helper()
 	s := newRawH2Server(t)
 	var dialed atomic.Pointer[gateConn]
