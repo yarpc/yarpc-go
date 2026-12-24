@@ -253,6 +253,21 @@ func (c *rawH2Conn) respond(streamID uint32) error {
 // respondWithBody answers the request on streamID with a 200 and body, and ends
 // the stream.
 func (c *rawH2Conn) respondWithBody(streamID uint32, body string) error {
+	return c.respondBody(streamID, body, true)
+}
+
+// respondOpenBody answers the request on streamID with a 200 and body while
+// keeping the stream open (no END_STREAM).
+func (c *rawH2Conn) respondOpenBody(streamID uint32, body string) error {
+	return c.respondBody(streamID, body, false)
+}
+
+// endStream finishes an open stream with an empty END_STREAM DATA frame.
+func (c *rawH2Conn) endStream(streamID uint32) error {
+	return c.write(func(fr *http2.Framer) error { return fr.WriteData(streamID, true, nil) })
+}
+
+func (c *rawH2Conn) respondBody(streamID uint32, body string, endStream bool) error {
 	var block bytes.Buffer
 	if err := hpack.NewEncoder(&block).WriteField(hpack.HeaderField{Name: ":status", Value: "200"}); err != nil {
 		return err
@@ -265,7 +280,7 @@ func (c *rawH2Conn) respondWithBody(streamID uint32, body string) error {
 		}); err != nil {
 			return err
 		}
-		return fr.WriteData(streamID, true, []byte(body))
+		return fr.WriteData(streamID, endStream, []byte(body))
 	})
 }
 
@@ -314,13 +329,13 @@ func h2Timings(t *testing.T, poll, pingTimeout time.Duration) {
 // the peer's HTTP/2 pool, which has no connection yet. The peer is released,
 // and its pool torn down, when the test ends. Connections are added with
 // pool.AddConn, and are watched by httpPeer.watchH2Conn.
-func newWatchedPool(t *testing.T, addr string, opts ...TransportOption) (*httpPeer, *connpool.Pool[*http2.ClientConn]) {
+func newWatchedPool(t *testing.T, addr string, opts ...TransportOption) (*httpPeer, *connpool.Pool[*h2ClientConn]) {
 	t.Helper()
 	return newWatchedPoolOn(t, NewTransport(opts...), addr)
 }
 
 // newWatchedPoolOn is newWatchedPool on a transport that has not been started.
-func newWatchedPoolOn(t *testing.T, tr *Transport, addr string) (*httpPeer, *connpool.Pool[*http2.ClientConn]) {
+func newWatchedPoolOn(t *testing.T, tr *Transport, addr string) (*httpPeer, *connpool.Pool[*h2ClientConn]) {
 	t.Helper()
 	require.NoError(t, tr.Start())
 	t.Cleanup(func() { assert.NoError(t, tr.Stop()) })
@@ -335,7 +350,7 @@ func newWatchedPoolOn(t *testing.T, tr *Transport, addr string) (*httpPeer, *con
 }
 
 // waitStopped waits for w to be closed and removed from its pool.
-func waitStopped(t *testing.T, w *connpool.Wrapper[*http2.ClientConn]) {
+func waitStopped(t *testing.T, w *connpool.Wrapper[*h2ClientConn]) {
 	t.Helper()
 	select {
 	case <-w.StoppedC:
@@ -346,7 +361,7 @@ func waitStopped(t *testing.T, w *connpool.Wrapper[*http2.ClientConn]) {
 
 // awaitBackoffError waits until the pool has no connection to give and says it
 // is backing off from failed dials, and returns what it says.
-func awaitBackoffError(t *testing.T, pool *connpool.Pool[*http2.ClientConn]) error {
+func awaitBackoffError(t *testing.T, pool *connpool.Pool[*h2ClientConn]) error {
 	t.Helper()
 	var got error
 	require.Eventually(t, func() bool {

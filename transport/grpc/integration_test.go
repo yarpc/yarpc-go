@@ -376,12 +376,13 @@ func TestGRPCCompression(t *testing.T) {
 			msg:        "ok, gzip compression",
 			compressor: _gzipCompressor,
 			wantMetrics: []metric{
-				{82, tagsCompression},
-				{82, tagsDecompression},
-				{29, tagsCompression},
-				{29, tagsDecompression},
-				{75, tagsCompression},
-				{75, tagsDecompression},
+				// Compressed byte counts produced by Go 1.27's compress/gzip.
+				{81, tagsCompression},
+				{81, tagsDecompression},
+				{30, tagsCompression},
+				{30, tagsDecompression},
+				{74, tagsCompression},
+				{74, tagsDecompression},
 			},
 		},
 	}

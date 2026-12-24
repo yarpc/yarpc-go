@@ -60,11 +60,11 @@ func (t *transportSender) Do(req *http.Request) (*http.Response, error) {
 // http.Client's extra error wrapping, matching transportSender's semantics
 // for the HTTP/1 path above.
 type h2ConnSender struct {
-	wrapper *connpool.Wrapper[*http2.ClientConn]
+	wrapper *connpool.Wrapper[*h2ClientConn]
 	// pool is the pool wrapper belongs to. When set, each request checks
 	// whether the pool needs to grow (see connpool.Pool.TryScaleUp), the way
 	// the gRPC outbound does after picking a connection. Nil disables that.
-	pool *connpool.Pool[*http2.ClientConn]
+	pool *connpool.Pool[*h2ClientConn]
 	// streamClaimed means the stream slot was already claimed via
 	// Pool.AcquireStream, so Do must not increment it again.
 	streamClaimed bool
@@ -91,7 +91,7 @@ func (s *h2ConnSender) Do(req *http.Request) (*http.Response, error) {
 		return resp, err
 	}
 
-	resp.Body = &streamCountBody{ReadCloser: resp.Body, release: s.wrapper.DecStreamCount}
+	resp.Body = &streamCountBody{ReadCloser: resp.Body, wrapper: s.wrapper}
 	return resp, nil
 }
 
@@ -108,16 +108,18 @@ func (s *h2ConnSender) retireIfUnusable(req *http.Request, err error) {
 		return
 	}
 	st := s.wrapper.Conn.State()
+	obs := s.wrapper.Conn.observer
+	closing := st.Closing || obs.gotGoAway()
 	// A connection out of stream IDs is neither closed nor closing, so only
 	// this error reveals it. With StrictMaxConcurrentStreams, x/net returns it
 	// only for a connection that will never take another request.
-	if !st.Closed && !st.Closing && err.Error() != h2ErrClientConnUnusable {
+	if !st.Closed && !closing && err.Error() != h2ErrClientConnUnusable {
 		return
 	}
 	// Retire now rather than waiting for the watcher, so PickConn stops
 	// handing it out.
 	if s.pool != nil {
-		retireClosedH2ConnState(s.pool, s.wrapper, st.Closed, st.MaxConcurrentStreams > 0)
+		retireClosedH2ConnState(s.pool, s.wrapper, st.Closed, obs.hasSeenSettings())
 	} else {
 		s.wrapper.Retire()
 	}
@@ -125,24 +127,24 @@ func (s *h2ConnSender) retireIfUnusable(req *http.Request, err error) {
 
 // streamCountBody holds a response's stream count until the stream is
 // finished: the body reaching EOF or failing, or being closed, whichever
-// comes first. release runs exactly once.
+// comes first. The stream count is decremented exactly once.
 type streamCountBody struct {
 	io.ReadCloser
-	release func()
+	wrapper *connpool.Wrapper[*h2ClientConn]
 	once    sync.Once
 }
 
 func (b *streamCountBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if err != nil {
-		b.once.Do(b.release)
+		b.once.Do(b.wrapper.DecStreamCount)
 	}
 	return n, err
 }
 
 func (b *streamCountBody) Close() error {
 	err := b.ReadCloser.Close()
-	b.once.Do(b.release)
+	b.once.Do(b.wrapper.DecStreamCount)
 	return err
 }
 
@@ -286,7 +288,9 @@ const (
 )
 
 func isRetryableH2Error(err error) bool {
-	if se, ok := err.(http2.StreamError); ok {
+	// On Go 1.27, x/net/http2 can use net/http's HTTP/2 client. Its stream
+	// errors convert to http2.StreamError through As, not a type assertion.
+	if se, ok := errors.AsType[http2.StreamError](err); ok {
 		return se.Code == http2.ErrCodeRefusedStream
 	}
 	switch err.Error() {

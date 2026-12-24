@@ -23,6 +23,7 @@ package http
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -129,6 +130,16 @@ func TestIsRetryableH2Error(t *testing.T) {
 			want: true,
 		},
 		{
+			msg:  "refused stream that converts to http2.StreamError",
+			err:  convertibleStreamError{code: http2.ErrCodeRefusedStream},
+			want: true,
+		},
+		{
+			msg:  "wrapped refused stream",
+			err:  fmt.Errorf("round trip: %w", http2.StreamError{Code: http2.ErrCodeRefusedStream}),
+			want: true,
+		},
+		{
 			msg:  "other stream error code",
 			err:  http2.StreamError{Code: http2.ErrCodeProtocol},
 			want: false,
@@ -154,6 +165,22 @@ func TestIsRetryableH2Error(t *testing.T) {
 			assert.Equal(t, tt.want, isRetryableH2Error(tt.err))
 		})
 	}
+}
+
+// convertibleStreamError stands in for the stream errors of net/http's own
+// HTTP/2 client, which convert to http2.StreamError only through errors.As.
+type convertibleStreamError struct {
+	code http2.ErrCode
+}
+
+func (e convertibleStreamError) Error() string { return "stream error: " + e.code.String() }
+
+func (e convertibleStreamError) As(target any) bool {
+	se, ok := target.(*http2.StreamError)
+	if ok {
+		*se = http2.StreamError{Code: e.code}
+	}
+	return ok
 }
 
 func TestNextH2Request(t *testing.T) {
@@ -262,7 +289,7 @@ func TestH2ConnSenderDo(t *testing.T) {
 	pool := connpool.NewPool(
 		context.Background(),
 		func() connpool.Config { return connpool.Config{MinConnections: 1, MaxConnections: 1} },
-		func(ctx context.Context) (*http2.ClientConn, error) { return tr.dialH2Conn(ctx, addr) },
+		func(ctx context.Context) (*h2ClientConn, error) { return tr.dialH2Conn(ctx, addr) },
 		zap.NewNop(),
 		addr,
 		nil,
@@ -272,7 +299,7 @@ func TestH2ConnSenderDo(t *testing.T) {
 	// httpPeer.watchH2Conn's teardown-only half so pool.Wait() below
 	// doesn't hang on the connections this test adds directly. AddConn runs
 	// OnConnAdded in its own goroutine, so it can block here.
-	pool.OnConnAdded = func(w *connpool.Wrapper[*http2.ClientConn]) {
+	pool.OnConnAdded = func(w *connpool.Wrapper[*h2ClientConn]) {
 		<-w.Context().Done()
 		w.Conn.Close()
 		pool.Remove(w)
@@ -417,17 +444,17 @@ func TestH2PeerSenderLifecycleErrors(t *testing.T) {
 // newTestH2Pool builds a pool of HTTP/2 connections to addr whose per-
 // connection watcher only does the teardown half of httpPeer.watchH2Conn, so
 // the tests below control connection health themselves.
-func newTestH2Pool(t *testing.T, tr *Transport, addr string) *connpool.Pool[*http2.ClientConn] {
+func newTestH2Pool(t *testing.T, tr *Transport, addr string) *connpool.Pool[*h2ClientConn] {
 	t.Helper()
 	pool := connpool.NewPool(
 		context.Background(),
 		func() connpool.Config { return connpool.Config{MinConnections: 1, MaxConnections: 1} },
-		func(ctx context.Context) (*http2.ClientConn, error) { return tr.dialH2Conn(ctx, addr) },
+		func(ctx context.Context) (*h2ClientConn, error) { return tr.dialH2Conn(ctx, addr) },
 		zap.NewNop(),
 		addr,
 		nil,
 	)
-	pool.OnConnAdded = func(w *connpool.Wrapper[*http2.ClientConn]) {
+	pool.OnConnAdded = func(w *connpool.Wrapper[*h2ClientConn]) {
 		<-w.Context().Done()
 		_ = w.Conn.Close()
 		pool.Remove(w)
@@ -619,6 +646,32 @@ func newBackoffTestPeer(t *testing.T, addr string) *httpPeer {
 		}
 	})
 	return p
+}
+
+// Exercise the actual stream error returned by the configured HTTP/2 client.
+// On Go 1.27 this need not be a concrete x/net/http2.StreamError.
+func TestH2PeerSenderRefusedStream(t *testing.T) {
+	server := newRawH2Server(t)
+	server.handler = func(c *rawH2Conn, streamID uint32) {
+		if server.requests.Load() == 1 {
+			_ = c.write(func(fr *http2.Framer) error {
+				return fr.WriteRSTStream(streamID, http2.ErrCodeRefusedStream)
+			})
+			return
+		}
+		_ = c.respond(streamID)
+	}
+	p := newBackoffTestPeer(t, server.addr())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.url(), strings.NewReader("replay me"))
+	require.NoError(t, err)
+	resp, err := (&h2PeerSender{peer: p}).Do(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.EqualValues(t, 2, server.requests.Load())
+	assert.EqualValues(t, 1, server.accepted.Load(), "a refused stream does not retire a healthy connection")
 }
 
 // TestH2PeerSenderRetryBackoff drives h2PeerSender against a server that
