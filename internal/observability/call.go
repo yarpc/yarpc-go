@@ -542,10 +542,16 @@ func (c call) logStreamEvent(err error, success bool, succMsg, errMsg string, ex
 		ce = c.edge.logger.Check(lvl, errMsg)
 	}
 
+	// Extractors may have side effects even when the event is sampled out.
+	contextField := c.extract(c.ctx)
+	if ce == nil {
+		return
+	}
+
 	fields := []zap.Field{
 		zap.String("rpcType", c.rpcType.String()),
 		zap.Bool("successful", success),
-		c.extract(c.ctx),
+		contextField,
 		zap.Error(err), // no-op if err == nil
 	}
 	fields = append(fields, extraFields...)
