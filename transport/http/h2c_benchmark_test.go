@@ -37,7 +37,6 @@ import (
 	"github.com/stretchr/testify/require"
 	intneth2 "go.uber.org/yarpc/internal/net/http2"
 	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
 	"golang.org/x/net/http2/hpack"
 )
 
@@ -67,13 +66,18 @@ func benchmarkH2CConnectionReads(b *testing.B, size int, parallel, buffered bool
 			b.Error(err)
 		}
 	})
-	var serverHandler http.Handler = h2c.NewHandler(handler, &http2.Server{})
-	if buffered {
-		serverHandler = newBufferedH2CHandler(handler, &http2.Server{}, nil)
-	}
-	server := httptest.NewUnstartedServer(serverHandler)
+	server := httptest.NewUnstartedServer(handler)
+	var protos http.Protocols
+	protos.SetHTTP1(true)
+	protos.SetHTTP2(true)
+	protos.SetUnencryptedHTTP2(true)
+	server.Config.Protocols = &protos
 	listener := &h2cCountingListener{Listener: server.Listener}
-	server.Listener = listener
+	if buffered {
+		server.Listener = wrapH2Listener(listener, false)
+	} else {
+		server.Listener = listener
+	}
 	server.Start()
 	b.Cleanup(func() {
 		server.Close()
@@ -204,29 +208,28 @@ func benchmarkH2CPriorKnowledge(b *testing.B, size int, parallel, idleClose bool
 		}
 	})
 
-	srv := &http.Server{}
-	h2s := &http2.Server{}
-	require.NoError(b, http2.ConfigureServer(srv, h2s))
-	var (
-		noIdleCloseH2S *http2.Server
-		helper         intneth2.ShutdownHelper
-	)
+	var protos http.Protocols
+	protos.SetHTTP1(true)
+	protos.SetHTTP2(true)
+	protos.SetUnencryptedHTTP2(true)
+	srv := &http.Server{
+		Handler:   handler,
+		Protocols: &protos,
+	}
+	var helper intneth2.ShutdownHelper
 	if idleClose {
 		srv.IdleTimeout = time.Minute
-		copied := *h2s
-		copied.IdleTimeout = xNetTimeoutValue
-		noIdleCloseH2S = &copied
+		require.NoError(b, initHTTP2WithoutIdleClose(srv))
 		srv.ConnState = h2cConnState
 		helper = intneth2.NewShutdownHelper(intneth2.IdleTimeout(time.Minute))
 	} else {
 		helper = intneth2.NewShutdownHelper()
 	}
-	srv.Handler = newBufferedH2CHandler(handler, h2s, noIdleCloseH2S)
 
 	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(b, err)
 	countingLn := &h2cCountingListener{Listener: rawLn}
-	ln := intneth2.WrapListener(countingLn, helper)
+	ln := wrapH2Listener(intneth2.WrapListener(countingLn, helper), false)
 	go func() { _ = srv.Serve(ln) }()
 	b.Cleanup(func() {
 		_ = srv.Close()
@@ -309,27 +312,27 @@ func benchmarkH2CIdleClose(b *testing.B, idleClose bool) {
 		w.WriteHeader(http.StatusOK)
 	})
 
-	srv := &http.Server{IdleTimeout: benchIdleTimeout}
-	h2s := &http2.Server{}
-	require.NoError(b, http2.ConfigureServer(srv, h2s))
-	var (
-		noIdleCloseH2S *http2.Server
-		helper         intneth2.ShutdownHelper
-	)
+	var protos http.Protocols
+	protos.SetHTTP1(true)
+	protos.SetHTTP2(true)
+	protos.SetUnencryptedHTTP2(true)
+	srv := &http.Server{
+		Handler:     handler,
+		IdleTimeout: benchIdleTimeout,
+		Protocols:   &protos,
+	}
+	var helper intneth2.ShutdownHelper
 	if idleClose {
-		copied := *h2s
-		copied.IdleTimeout = xNetTimeoutValue
-		noIdleCloseH2S = &copied
+		require.NoError(b, initHTTP2WithoutIdleClose(srv))
 		srv.ConnState = h2cConnState
 		helper = intneth2.NewShutdownHelper(intneth2.IdleTimeout(benchIdleTimeout))
 	} else {
 		helper = intneth2.NewShutdownHelper()
 	}
-	srv.Handler = newBufferedH2CHandler(handler, h2s, noIdleCloseH2S)
 
 	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(b, err)
-	ln := intneth2.WrapListener(rawLn, helper)
+	ln := wrapH2Listener(intneth2.WrapListener(rawLn, helper), false)
 	go func() { _ = srv.Serve(ln) }()
 	b.Cleanup(func() { _ = srv.Close() })
 

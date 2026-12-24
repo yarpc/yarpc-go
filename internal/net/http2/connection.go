@@ -27,8 +27,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	xhttp2 "golang.org/x/net/http2"
 )
 
 // ConnectionTrackerFunc is the function signature for keeping track of a
@@ -217,14 +215,14 @@ func (tc *TrackedConn) Read(b []byte) (n int, err error) {
 	}
 
 	p := b[:n]
-	if preface := xhttp2.ClientPreface; tc.sniffed < len(preface) {
-		k := min(len(p), len(preface)-tc.sniffed)
-		if string(p[:k]) != preface[tc.sniffed:tc.sniffed+k] {
+	if tc.sniffed < len(clientPreface) {
+		k := min(len(p), len(clientPreface)-tc.sniffed)
+		if string(p[:k]) != clientPreface[tc.sniffed:tc.sniffed+k] {
 			tc.untracked = true
 			return n, err
 		}
 		tc.sniffed += k
-		if tc.sniffed < len(preface) {
+		if tc.sniffed < len(clientPreface) {
 			return n, err
 		}
 		p = p[k:]
@@ -333,8 +331,8 @@ func (tc *TrackedConn) Write(b []byte) (n int, err error) {
 				break // the rest of b was buffered: nothing left to write
 			}
 			length := int(tc.wbuf[0])<<16 | int(tc.wbuf[1])<<8 | int(tc.wbuf[2])
-			typ := xhttp2.FrameType(tc.wbuf[3])
-			if typ == xhttp2.FrameGoAway && length >= 8 {
+			typ := tc.wbuf[3]
+			if typ == frameTypeGoAway && length >= 8 {
 				tc.wgoAway = true
 				n += k
 				continue
@@ -354,7 +352,7 @@ func (tc *TrackedConn) Write(b []byte) (n int, err error) {
 			}
 			tc.wn = 0
 			tc.wsent = 0
-			tc.wscan.updateHeaderBlock(typ, xhttp2.Flags(tc.wbuf[4]))
+			tc.wscan.updateHeaderBlock(typ, tc.wbuf[4])
 			tc.prefaceSent = true
 			tc.wscan.skip = length
 			n += k
@@ -397,9 +395,9 @@ func (tc *TrackedConn) Write(b []byte) (n int, err error) {
 		}
 		hdr := b[off : off+frameHeaderLen]
 		length := int(hdr[0])<<16 | int(hdr[1])<<8 | int(hdr[2])
-		typ := xhttp2.FrameType(hdr[3])
-		if typ != xhttp2.FrameGoAway || length < 8 {
-			tc.wscan.updateHeaderBlock(typ, xhttp2.Flags(hdr[4]))
+		typ := hdr[3]
+		if typ != frameTypeGoAway || length < 8 {
+			tc.wscan.updateHeaderBlock(typ, hdr[4])
 			tc.prefaceSent = true
 			off += frameHeaderLen
 			tc.wscan.skip = length

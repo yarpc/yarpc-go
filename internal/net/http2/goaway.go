@@ -23,16 +23,28 @@
 package http2
 
 import (
-	"bytes"
 	"encoding/binary"
 	"net"
 	"os"
 	"time"
-
-	xhttp2 "golang.org/x/net/http2"
 )
 
 const (
+	// RFC 9113 HTTP/2 connection preface, frame types, flags, and error codes.
+	clientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+	frameTypeHeaders      byte = 0x1
+	frameTypeSettings     byte = 0x4
+	frameTypePushPromise  byte = 0x5
+	frameTypePing         byte = 0x6
+	frameTypeGoAway       byte = 0x7
+	frameTypeContinuation byte = 0x9
+
+	flagHeadersEndHeaders byte = 0x4
+	flagPingAck           byte = 0x1
+
+	errCodeNo uint32 = 0x0
+
 	frameHeaderLen = 9
 	goAwayFrameLen = frameHeaderLen + 8
 	maxStreamID    = 1<<31 - 1
@@ -60,19 +72,23 @@ const (
 // the ACKs of PINGs the HTTP/2 server sends itself.
 var pingData = [8]byte{'y', 'a', 'r', 'p', 'c', 'g', 'o', 'a'}
 
-// goAwayFrame encodes a GOAWAY frame with NO_ERROR (RFC 9113 §6.8), with the
-// x/net/http2 framer that net/http's HTTP/2 implementation is copied from.
+// goAwayFrame encodes a GOAWAY frame with NO_ERROR (RFC 9113 §6.8).
 func goAwayFrame(lastStreamID uint32) []byte {
-	var buf bytes.Buffer
-	_ = xhttp2.NewFramer(&buf, nil).WriteGoAway(lastStreamID, xhttp2.ErrCodeNo, nil)
-	return buf.Bytes()
+	frame := make([]byte, goAwayFrameLen)
+	frame[2] = 8 // payload length
+	frame[3] = frameTypeGoAway
+	binary.BigEndian.PutUint32(frame[frameHeaderLen:], lastStreamID&maxStreamID)
+	binary.BigEndian.PutUint32(frame[frameHeaderLen+4:], errCodeNo)
+	return frame
 }
 
-// pingFrame encodes the PING frame sent with the first GOAWAY.
+// pingFrame encodes the PING frame sent with the first GOAWAY (RFC 9113 §6.7).
 func pingFrame() []byte {
-	var buf bytes.Buffer
-	_ = xhttp2.NewFramer(&buf, nil).WritePing(false, pingData)
-	return buf.Bytes()
+	frame := make([]byte, frameHeaderLen+len(pingData))
+	frame[2] = byte(len(pingData)) // payload length
+	frame[3] = frameTypePing
+	copy(frame[frameHeaderLen:], pingData[:])
+	return frame
 }
 
 // frameScanner follows HTTP/2 frame boundaries in a byte stream.
@@ -94,11 +110,11 @@ func (s *frameScanner) scan(p []byte, fn func(start int, frame []byte)) {
 
 // updateHeaderBlock updates s.inHeaderBlock for a frame header with the given
 // type and flags.
-func (s *frameScanner) updateHeaderBlock(typ xhttp2.FrameType, flags xhttp2.Flags) {
+func (s *frameScanner) updateHeaderBlock(typ, flags byte) {
 	switch typ {
-	case xhttp2.FrameHeaders, xhttp2.FramePushPromise, xhttp2.FrameContinuation:
+	case frameTypeHeaders, frameTypePushPromise, frameTypeContinuation:
 		// END_HEADERS is the same flag for all three.
-		s.inHeaderBlock = !flags.Has(xhttp2.FlagHeadersEndHeaders)
+		s.inHeaderBlock = flags&flagHeadersEndHeaders == 0
 	}
 }
 
@@ -147,21 +163,21 @@ func (s *frameScanner) scanWith(
 			return
 		}
 		length := int(s.buf[0])<<16 | int(s.buf[1])<<8 | int(s.buf[2])
-		typ := xhttp2.FrameType(s.buf[3])
-		if typ == xhttp2.FramePing && length == len(pingData) && s.n < len(s.buf) {
+		typ := s.buf[3]
+		if typ == frameTypePing && length == len(pingData) && s.n < len(s.buf) {
 			continue
 		}
 		if onHeaderBlock != nil {
 			streamID := binary.BigEndian.Uint32(s.buf[5:]) & maxStreamID
 			if s.inHeaderBlock {
-				if typ != xhttp2.FrameContinuation || streamID != s.headerStream {
+				if typ != frameTypeContinuation || streamID != s.headerStream {
 					s.headerStream = 0
 				}
-			} else if typ == xhttp2.FrameHeaders && streamID%2 == 1 {
+			} else if typ == frameTypeHeaders && streamID%2 == 1 {
 				s.headerStream = streamID
 			}
 		}
-		s.updateHeaderBlock(typ, xhttp2.Flags(s.buf[4]))
+		s.updateHeaderBlock(typ, s.buf[4])
 		fn(off-s.n, s.buf[:s.n])
 		s.skip = length - (s.n - frameHeaderLen)
 		s.n = 0
@@ -210,12 +226,12 @@ func (tc *TrackedConn) headerBlockRead(id uint32) {
 // the HTTP/2 server stops accepting new streams and writes the authoritative
 // second GOAWAY itself: see boundaryRead.
 func (tc *TrackedConn) frameRead(_ int, frame []byte) {
-	switch xhttp2.FrameType(frame[3]) {
-	case xhttp2.FrameSettings:
+	switch frame[3] {
+	case frameTypeSettings:
 		tc.sawSettings = true
-	case xhttp2.FramePing:
+	case frameTypePing:
 		if (tc.shuttingDown.Load() || tc.idle.closing.Load()) &&
-			xhttp2.Flags(frame[4]).Has(xhttp2.FlagPingAck) &&
+			frame[4]&flagPingAck != 0 &&
 			len(frame) == frameHeaderLen+len(pingData) && [8]byte(frame[frameHeaderLen:]) == pingData {
 			tc.ackRead = true
 			if !tc.injected {
@@ -298,8 +314,8 @@ func (tc *TrackedConn) rewindWriteScannerLocked(
 		}
 		hdr := written[off : off+frameHeaderLen]
 		length := int(hdr[0])<<16 | int(hdr[1])<<8 | int(hdr[2])
-		typ := xhttp2.FrameType(hdr[3])
-		tc.wscan.updateHeaderBlock(typ, xhttp2.Flags(hdr[4]))
+		typ := hdr[3]
+		tc.wscan.updateHeaderBlock(typ, hdr[4])
 		tc.prefaceSent = true
 		off += frameHeaderLen
 		tc.wscan.skip = length
@@ -324,7 +340,7 @@ func (tc *TrackedConn) rewindWriteScannerLocked(
 func (tc *TrackedConn) finishServerGoAwayLocked(prev int) (int, error) {
 	length := int(tc.wbuf[0])<<16 | int(tc.wbuf[1])<<8 | int(tc.wbuf[2])
 	serverLast := binary.BigEndian.Uint32(tc.wbuf[frameHeaderLen:]) & maxStreamID
-	errCode := xhttp2.ErrCode(binary.BigEndian.Uint32(tc.wbuf[frameHeaderLen+4:]))
+	errCode := binary.BigEndian.Uint32(tc.wbuf[frameHeaderLen+4:])
 	debugLen := length - 8
 	curBytes := goAwayFrameLen - prev
 
@@ -341,7 +357,7 @@ func (tc *TrackedConn) finishServerGoAwayLocked(prev int) (int, error) {
 				tc.wgoAway = prev > 0
 				return 0, err
 			}
-		} else if errCode == xhttp2.ErrCodeNo && serverLast >= tc.sentLastStreamID {
+		} else if errCode == errCodeNo && serverLast >= tc.sentLastStreamID {
 			tc.wn = 0
 			tc.wsent = 0
 			tc.wgoAway = false
@@ -353,7 +369,7 @@ func (tc *TrackedConn) finishServerGoAwayLocked(prev int) (int, error) {
 	}
 
 	out := tc.wbuf[tc.wsent:goAwayFrameLen]
-	if tc.goAway >= goAwaySecond && errCode != xhttp2.ErrCodeNo && serverLast > tc.sentLastStreamID {
+	if tc.goAway >= goAwaySecond && errCode != errCodeNo && serverLast > tc.sentLastStreamID {
 		frame := tc.wbuf
 		binary.BigEndian.PutUint32(frame[frameHeaderLen:], tc.sentLastStreamID)
 		out = frame[tc.wsent:goAwayFrameLen]
