@@ -342,7 +342,7 @@ func (d *Dispatcher) Register(rs []transport.Procedure) {
 	for _, r := range rs {
 		switch r.HandlerSpec.Type() {
 		case transport.Unary:
-			h := middleware.ApplyUnaryInbound(r.HandlerSpec.Unary(),
+			h := inboundmiddleware.BindUnary(r.HandlerSpec.Unary(),
 				d.inboundMiddleware.Unary)
 			r.HandlerSpec = transport.NewUnaryHandlerSpec(h)
 		case transport.Oneway:

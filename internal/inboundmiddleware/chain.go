@@ -53,6 +53,21 @@ func UnaryChain(mw ...middleware.UnaryInbound) middleware.UnaryInbound {
 
 type unaryChain []middleware.UnaryInbound
 
+// BindUnary builds the continuations once for a fixed handler and middleware chain.
+func BindUnary(h transport.UnaryHandler, m middleware.UnaryInbound) transport.UnaryHandler {
+	chain, ok := m.(unaryChain)
+	if !ok {
+		return middleware.ApplyUnaryInbound(h, m)
+	}
+
+	// As in unaryChain.Handle, hide any additional methods on the final handler.
+	h = unaryChainExec{Final: h}
+	for i := len(chain) - 1; i >= 0; i-- {
+		h = middleware.ApplyUnaryInbound(h, chain[i])
+	}
+	return h
+}
+
 func (c unaryChain) Handle(ctx context.Context, req *transport.Request, resw transport.ResponseWriter, h transport.UnaryHandler) error {
 	return unaryChainExec{
 		Chain: []middleware.UnaryInbound(c),
@@ -61,7 +76,7 @@ func (c unaryChain) Handle(ctx context.Context, req *transport.Request, resw tra
 }
 
 // unaryChainExec adapts a series of `UnaryInbound`s into a UnaryHandler.
-// It is scoped to a single request to the `Handler` and is not thread-safe.
+// Handle advances a copy so repeated calls start at the same middleware.
 type unaryChainExec struct {
 	Chain []middleware.UnaryInbound
 	Final transport.UnaryHandler
