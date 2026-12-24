@@ -24,6 +24,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -68,9 +69,11 @@ func TestUnaryChain(t *testing.T) {
 	tests := []struct {
 		desc string
 		mw   middleware.UnaryInbound
+		bind func(transport.UnaryHandler, middleware.UnaryInbound) transport.UnaryHandler
 	}{
-		{"flat chain", UnaryChain(before, retryUnaryInbound, after, nil)},
-		{"nested chain", UnaryChain(before, UnaryChain(retryUnaryInbound, nil, after))},
+		{"flat chain", UnaryChain(before, retryUnaryInbound, after, nil), middleware.ApplyUnaryInbound},
+		{"nested chain", UnaryChain(before, UnaryChain(retryUnaryInbound, nil, after)), middleware.ApplyUnaryInbound},
+		{"bound chain", UnaryChain(before, UnaryChain(retryUnaryInbound, nil, after)), BindUnary},
 	}
 
 	for _, tt := range tests {
@@ -94,12 +97,83 @@ func TestUnaryChain(t *testing.T) {
 				h.EXPECT().Handle(ctx, req, resw).Return(errors.New("great sadness")),
 			).Return(nil)
 
-			err := middleware.ApplyUnaryInbound(h, tt.mw).Handle(ctx, req, resw)
+			err := tt.bind(h, tt.mw).Handle(ctx, req, resw)
 
 			assert.NoError(t, err, "expected success")
 			assert.Equal(t, 1, before.Count, "expected outer inbound middleware to be called once")
 			assert.Equal(t, 2, after.Count, "expected inner inbound middleware to be called twice")
 		})
+	}
+}
+
+type nopUnaryHandler struct{}
+
+func (nopUnaryHandler) Handle(context.Context, *transport.Request, transport.ResponseWriter) error {
+	return nil
+}
+
+func TestBindUnaryHandlerVisibility(t *testing.T) {
+	// A handler may implement both interfaces, as the JSON handler does.
+	h := struct {
+		nopUnaryHandler
+		transport.OnewayHandler
+	}{}
+	check := middleware.UnaryInboundFunc(func(ctx context.Context, req *transport.Request, w transport.ResponseWriter, next transport.UnaryHandler) error {
+		_, visible := next.(transport.OnewayHandler)
+		assert.False(t, visible)
+		return next.Handle(ctx, req, w)
+	})
+	bound := BindUnary(h, UnaryChain(middleware.NopUnaryInbound, check))
+	require.NoError(t, bound.Handle(context.Background(), &transport.Request{}, nil))
+}
+
+func TestBindUnaryConcurrentReuse(t *testing.T) {
+	denied := errors.New("denied")
+	gate := middleware.UnaryInboundFunc(func(ctx context.Context, req *transport.Request, w transport.ResponseWriter, next transport.UnaryHandler) error {
+		if req.Caller == "blocked" {
+			return denied
+		}
+		return next.Handle(ctx, req, w)
+	})
+	bound := BindUnary(nopUnaryHandler{}, UnaryChain(middleware.NopUnaryInbound, gate))
+	for _, caller := range []string{"allowed", "blocked"} {
+		t.Run(caller, func(t *testing.T) {
+			t.Parallel()
+			err := bound.Handle(context.Background(), &transport.Request{Caller: caller}, nil)
+			if caller == "blocked" {
+				assert.ErrorIs(t, err, denied)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func BenchmarkBindUnary(b *testing.B) {
+	for _, n := range []int{0, 1, 4, 8} {
+		layers := make([]middleware.UnaryInbound, n)
+		for i := range layers {
+			layers[i] = middleware.NopUnaryInbound
+		}
+		chain := UnaryChain(layers...)
+		for _, tc := range []struct {
+			name string
+			h    transport.UnaryHandler
+		}{
+			{"dynamic", middleware.ApplyUnaryInbound(nopUnaryHandler{}, chain)},
+			{"bound", BindUnary(nopUnaryHandler{}, chain)},
+		} {
+			b.Run(fmt.Sprintf("%d/%s", n, tc.name), func(b *testing.B) {
+				ctx, req := context.Background(), &transport.Request{}
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					if err := tc.h.Handle(ctx, req, nil); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
 	}
 }
 
