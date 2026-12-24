@@ -289,11 +289,17 @@ func metricProcedure(procedure, encoding string) string {
 }
 
 func encodeMetricProcedure(procedure string, thrift bool) string {
-	var (
+	// Keep the temporary copy on the stack for short procedure names.
+	var scratch [96]byte
+	var b []byte
+	if len(procedure) <= len(scratch) {
+		b = scratch[:len(procedure)]
+		copy(b, procedure)
+	} else {
 		b = []byte(procedure)
-		w = 0
-	)
+	}
 
+	w := 0
 	for i := 0; i < len(b); i++ {
 		if b[i] == '.' {
 			w = 0

@@ -3813,6 +3813,28 @@ func TestStreamingMetrics(t *testing.T) {
 	})
 }
 
+func TestEncodeMetricProcedureLengths(t *testing.T) {
+	for _, n := range []int{32, 33, 96, 97, 256} {
+		const prefix = "pkg.Service::"
+		method := strings.Repeat("A", n-len(prefix))
+		got := encodeMetricProcedure(prefix+method, false)
+		assert.Equal(t, "service/"+strings.ToLower(method), got)
+	}
+}
+
+func BenchmarkEncodeMetricProcedure(b *testing.B) {
+	for _, n := range []int{32, 33, 64, 96, 97, 256} {
+		const prefix = "pkg.Service::"
+		name := prefix + strings.Repeat("A", n-len(prefix))
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				encodeMetricProcedure(name, false)
+			}
+		})
+	}
+}
+
 func TestMiddlewareLoggingWithMetricProcedure(t *testing.T) {
 	ctx := context.Background()
 	core, logs := observer.New(zapcore.DebugLevel)
