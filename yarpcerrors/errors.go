@@ -37,6 +37,9 @@ func Newf(code Code, format string, args ...interface{}) *Status {
 	var err error
 	if len(args) == 0 {
 		err = errors.New(format)
+	} else if msg, ok := args[0].(string); ok && len(args) == 1 && format == "%s" {
+		// Reuse literal messages passed with a constant format for go vet.
+		err = errors.New(msg)
 	} else {
 		err = fmt.Errorf(format, args...)
 	}

@@ -17,7 +17,8 @@ PROGO_GRPC_VERSION := 1.2.0
 RAGEL_VERSION := 6.10
 ERRCHECK_VERSION := 1.30.0
 GOLINT_VERSION := 0.0.0-20210508222113-6edffad5e616
-STATICHCHECK_VERSION := 0.8.2
+# Install separately so the analyzer's dependencies don't constrain consumers.
+STATICCHECK_VERSION := 0.8.2
 GOIMPORTS_VERSION := 0.51.0
 BENCHSTAT_VERSION := 0.0.0-20230113213139-801c7ef9e5c5
 
@@ -97,7 +98,7 @@ $(BIN)/golint:
 
 $(BIN)/staticcheck:
 	@mkdir -p $(BIN)
-	GOBIN=$(BIN) go install "honnef.co/go/tools/cmd/staticcheck@v$(STATICHCHECK_VERSION)"
+	GOBIN=$(BIN) go install "honnef.co/go/tools/cmd/staticcheck@v$(STATICCHECK_VERSION)"
 
 $(BIN)/goimports:
 	@mkdir -p $(BIN)
