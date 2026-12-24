@@ -257,6 +257,28 @@ func TestFromError(t *testing.T) {
 	})
 }
 
+func TestFromErrorStatusPrecedence(t *testing.T) {
+	st := FromError(InvalidArgumentErrorf("invalid"))
+	assert.Same(t, st, FromError(st))
+	assert.Same(t, st, FromError(errors.Join(customYARPCError{err: "other"}, st)))
+}
+
+func BenchmarkFromError(b *testing.B) {
+	st := FromError(InvalidArgumentErrorf("invalid"))
+	for name, err := range map[string]error{
+		"direct":   st,
+		"wrapped":  fmt.Errorf("wrapped: %w", st),
+		"provider": customYARPCError{err: "custom"},
+	} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				FromError(err)
+			}
+		})
+	}
+}
+
 func TestIsStatus(t *testing.T) {
 	t.Run("nil", func(t *testing.T) {
 		assert.False(t, IsStatus(nil))
