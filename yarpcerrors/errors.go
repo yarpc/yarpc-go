@@ -75,7 +75,13 @@ func FromError(err error) *Status {
 	}
 }
 
-func fromError(err error) (st *Status, ok bool) {
+func fromError(err error) (*Status, bool) {
+	// Avoid allocating the errors.As target for a direct status.
+	if st, ok := err.(*Status); ok {
+		return st, true
+	}
+
+	var st *Status
 	if errors.As(err, &st) {
 		return st, true
 	}
