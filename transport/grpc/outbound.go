@@ -21,7 +21,9 @@
 package grpc
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"io/ioutil"
 	"strings"
 	"sync"
@@ -182,13 +184,19 @@ func (o *Outbound) invoke(
 	if request.Body != nil {
 		if buffer, ok := request.Body.(mem.Buffer); ok {
 			msg = buffer
+		} else if reader, ok := request.Body.(*bytes.Reader); ok {
+			payload := make([]byte, reader.Len())
+			if _, readErr := io.ReadFull(reader, payload); readErr != nil {
+				return readErr
+			}
+			msg = payload
 		} else {
-			var bytes []byte
-			bytes, err = ioutil.ReadAll(request.Body)
+			var payload []byte
+			payload, err = ioutil.ReadAll(request.Body)
 			if err != nil {
 				return err
 			}
-			msg = bytes
+			msg = payload
 		}
 	}
 	fullMethod, err := procedureNameToFullMethod(request.Procedure)

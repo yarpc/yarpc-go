@@ -85,6 +85,37 @@ func TestYARPCBasic(t *testing.T) {
 	})
 }
 
+func TestYARPCUnarySendsUnreadRequestBytes(t *testing.T) {
+	t.Parallel()
+	opts := testEnvOptions{}
+	opts.do(t, func(t *testing.T, env *testEnv) {
+		const prefix = "already read"
+		data, err := proto.Marshal(&examplepb.SetValueRequest{Key: "foo", Value: "bar"})
+		require.NoError(t, err)
+		reader := bytes.NewReader(append([]byte(prefix), data...))
+		_, err = reader.Seek(int64(len(prefix)), io.SeekStart)
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithTimeout(context.Background(), testtime.Second)
+		defer cancel()
+		response, err := env.Outbound.Call(ctx, &transport.Request{
+			Caller:    env.Caller,
+			Service:   env.Service,
+			Encoding:  protobuf.Encoding,
+			Procedure: procedure.ToName("uber.yarpc.internal.examples.protobuf.example.KeyValue", "SetValue"),
+			Body:      reader,
+			BodySize:  len(prefix) + len(data),
+		})
+		require.NoError(t, err)
+		defer response.Body.Close()
+		assert.Zero(t, reader.Len())
+
+		value, err := env.GetValueYARPC(context.Background(), "foo")
+		require.NoError(t, err)
+		assert.Equal(t, "bar", value)
+	})
+}
+
 func TestGRPCBasic(t *testing.T) {
 	t.Parallel()
 	te := testEnvOptions{}
